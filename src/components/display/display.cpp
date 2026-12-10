@@ -330,15 +330,16 @@ void displayShowVoiceText(const char *detectedText, const char *statusText, uint
     tft.print(detectedText && detectedText[0] ? detectedText : "Listening...");
 }
 
-void displayShowLoraStatus(const char *loraInfo, const char *wifiInfo, uint8_t brightnessPct)
+void displayShowLoraStatus(const char *selfId, int onlineCount, const char *loraInfo, uint8_t brightnessPct)
 {
     // Render compact status footer at bottom of screen without full-screen flicker
     tft.fillRect(10, 224, tft.width() - 20, 14, COLOR_NAVY);
-    tft.setTextColor(COLOR_CYAN);
+    tft.setTextColor(onlineCount > 0 ? COLOR_GREEN : COLOR_CYAN);
     tft.setTextSize(1);
     tft.setCursor(14, 227);
-    tft.printf("BL:%u%% | LoRa:%s | %s",
+    tft.printf("%s | Online:%d | BL:%u%% | %s",
+               selfId ? selfId : "NODE",
+               onlineCount,
                brightnessPct,
-               loraInfo ? loraInfo : "Idle",
-               wifiInfo ? wifiInfo : "");
+               loraInfo ? loraInfo : "RX");
 }

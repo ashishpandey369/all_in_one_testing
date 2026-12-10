@@ -361,7 +361,9 @@ void diagnosticsRunActive4()
     printLine(summary, "2. ILI9341 + BL", "SCK:12 MOSI:11 MISO:13 BL:7", dispSt, dispWithBl);
 
     DiagStatus loraSt = probeLora(detail, sizeof(detail));
-    printLine(summary, "3. LoRa RA-02", "CS:15 RST:14 DIO0:21 PTT:0", loraSt, detail);
+    char loraWithId[140];
+    snprintf(loraWithId, sizeof(loraWithId), "%s | %s | Online=%d", loraGetSelfId(), detail, loraGetOnlineCount());
+    printLine(summary, "3. LoRa RA-02", "CS:15 RST:14 DIO0:21 PTT:0", loraSt, loraWithId);
 
     DiagStatus micSt = probeInmp441Mic(detail, sizeof(detail));
     printLine(summary, "4. INMP441 Mic", "BCLK:42 LRC:41 SD:5", micSt, detail);
@@ -488,6 +490,8 @@ void diagnosticsHandleSerial()
                 } else {
                     Serial.println("[LORA] Usage: send <message>");
                 }
+            } else if (cmd == "peers") {
+                loraPrintPeers();
             } else if (cmd.startsWith("bl ")) {
                 int pct = rawCmd.substring(3).toInt();
                 if (pct < 0) pct = 0;
@@ -498,7 +502,7 @@ void diagnosticsHandleSerial()
                 } else {
                     displayWake();
                     displaySetBrightnessPct((uint8_t)pct);
-                    displayShowLoraStatus("RX Ready", "WiFi:LoRa-RX", (uint8_t)pct);
+                    displayShowLoraStatus(loraGetSelfId(), loraGetOnlineCount(), "RX", (uint8_t)pct);
                     Serial.printf("[DISPLAY] Brightness -> %d%%\n", pct);
                 }
             } else if (cmd == "i2c") {
@@ -517,6 +521,7 @@ void diagnosticsHandleSerial()
             } else if (cmd == "help" || cmd == "?") {
                 Serial.println("\nCommands:");
                 Serial.println("  send <txt> -> Send text/data packet over 433 MHz LoRa");
+                Serial.println("  peers      -> Show self device ID & online LoRa devices");
                 Serial.println("  bl <0-100> -> Set TFT display brightness percentage");
                 Serial.println("  active     -> Check the 4 active components (ESP32, Display, LoRa, Mic)");
                 Serial.println("  diag       -> Run full 12-component pin connectivity scan");

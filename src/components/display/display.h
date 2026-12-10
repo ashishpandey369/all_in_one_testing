@@ -37,7 +37,7 @@ void updateBrightnessTest(bool isAsleep);
 // alertLevel: 0 = normal listening, 1 = pending confirmation (yellow/orange), 2 = confirmed SOS (red)
 void displayShowVoiceText(const char *detectedText, const char *statusText, uint8_t alertLevel = 0);
 
-// Update LoRa / Brightness / Wi-Fi RX status banner on screen
-void displayShowLoraStatus(const char *loraInfo, const char *wifiInfo, uint8_t brightnessPct);
+// Update LoRa / Identity / Online Peer Count / Brightness banner on screen
+void displayShowLoraStatus(const char *selfId, int onlineCount, const char *loraInfo, uint8_t brightnessPct);
 
 #endif // DISPLAY_H

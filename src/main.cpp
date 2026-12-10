@@ -44,6 +44,7 @@ void setup()
     Serial.println("   POCKET NODE — ESP32-S3 N16R8 (4 ACTIVE COMPONENTS)");
     Serial.println("===============================================================");
     Serial.printf(" [RESET]     Reason: %s (%d)\n", resetReasonStr(esp_reset_reason()), (int)esp_reset_reason());
+    Serial.printf(" [DEVICE ID] Auto Identity: %s (from eFuse MAC)\n", loraGetSelfId());
     Serial.printf(" [POWER]     BTN: GPIO %d  LATCH: GPIO %d (Tap=Brightness | Hold 3s=OFF)\n",
                   PIN_POWER_BTN, PIN_POWER_LATCH);
     Serial.printf(" [DISPLAY]   SCK:%d  MOSI:%d  MISO:%d  CS:%d  DC:%d  RST:%d  BL:%d (65%%)\n",
@@ -70,7 +71,7 @@ void setup()
         char urlBuf[32];
         snprintf(urlBuf, sizeof(urlBuf), "http://%s", wifiIp);
         displayShowVoiceText("Listening...", urlBuf, 0);
-        displayShowLoraStatus(loraIsReady() ? "RX Ready" : "No LoRa", "WiFi:LoRa-RX", displayGetBrightnessPct());
+        displayShowLoraStatus(loraGetSelfId(), loraGetOnlineCount(), loraIsReady() ? "RX" : "NoLoRa", displayGetBrightnessPct());
     }
 
     // 4. Fast boot check of the 4 active components (run 'diag' in Serial for all 12 modules)

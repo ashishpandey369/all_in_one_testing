@@ -7,6 +7,7 @@
 #include <Arduino.h>
 #include <SPI.h>
 #include <RadioLib.h>
+#include <esp_mac.h>
 
 namespace {
     SPIClass spiLora(HSPI);
@@ -16,12 +17,32 @@ namespace {
     bool radioReady = false;
     volatile bool rxPacketFlag = false;
 
+    // Auto-generated unique device identity from silicon eFuse MAC
+    bool idInitialized = false;
+    uint16_t myShortId = 0;
+    char myNodeId[16] = "NODE-0000";
+
+    // Online peer tracking (auto-detects other LoRa Pocket Nodes without hardcoded IDs)
+    constexpr int MAX_PEERS = 8;
+    constexpr uint32_t PEER_TIMEOUT_MS = 16000;
+    struct LoRaPeer {
+        bool active;
+        uint16_t id;
+        uint32_t lastSeenMs;
+        float rssi;
+        float snr;
+    };
+    LoRaPeer peers[MAX_PEERS] = {};
+    int onlinePeerCount = 0;
+    uint32_t nextHeartbeatMs = 0;
+
     // PTT tracking (short tap = send PING text; hold >= 250ms = record & send voice over LoRa)
     bool lastPttPressed = false;
     uint32_t pttPressStartMs = 0;
     uint8_t nextVoiceMsgId = 1;
 
     // IMA-ADPCM Decoder state for incoming LoRa voice packets
+    uint16_t rxVoiceSender = 0;
     uint8_t rxVoiceMsgId = 0;
     int32_t rxAdpcmPred = 0;
     int rxAdpcmStepIdx = 0;
@@ -60,9 +81,131 @@ namespace {
         return (int16_t)rxAdpcmPred;
     }
 
+    void initSelfIdentity()
+    {
+        if (idInitialized) return;
+        uint8_t mac[6] = {0};
+        esp_read_mac(mac, ESP_MAC_WIFI_STA);
+        myShortId = ((uint16_t)mac[4] << 8) | mac[5];
+        if (myShortId == 0) myShortId = 0x0001;
+        snprintf(myNodeId, sizeof(myNodeId), "NODE-%02X%02X", (myShortId >> 8) & 0xFF, myShortId & 0xFF);
+        randomSeed((uint32_t)ESP.getEfuseMac() ^ micros());
+        idInitialized = true;
+    }
+
+    void buildPeerListString(char *buf, size_t len)
+    {
+        if (onlinePeerCount == 0) {
+            snprintf(buf, len, "None");
+            return;
+        }
+        int pos = 0;
+        for (int i = 0; i < MAX_PEERS; i++) {
+            if (peers[i].active) {
+                pos += snprintf(buf + pos, len - pos, "%sNODE-%04X", pos > 0 ? "," : "", peers[i].id);
+                if (pos >= (int)len - 12) break;
+            }
+        }
+    }
+
+    void syncPeerUi(const char *statusLabel)
+    {
+        char peerList[96];
+        buildPeerListString(peerList, sizeof(peerList));
+        wifiLoraPushStatus(myNodeId, onlinePeerCount, peerList);
+        displayShowLoraStatus(myNodeId, onlinePeerCount, statusLabel, displayGetBrightnessPct());
+    }
+
+    int countActivePeers()
+    {
+        int cnt = 0;
+        for (int i = 0; i < MAX_PEERS; i++) {
+            if (peers[i].active) cnt++;
+        }
+        return cnt;
+    }
+
+    void markPeerSeen(uint16_t peerId, float rssi, float snr)
+    {
+        if (peerId == 0 || peerId == myShortId) return;
+
+        int emptyIdx = -1;
+        int foundIdx = -1;
+        for (int i = 0; i < MAX_PEERS; i++) {
+            if (peers[i].active && peers[i].id == peerId) {
+                foundIdx = i;
+                break;
+            }
+            if (!peers[i].active && emptyIdx < 0) {
+                emptyIdx = i;
+            }
+        }
+
+        uint32_t now = millis();
+        if (foundIdx >= 0) {
+            peers[foundIdx].lastSeenMs = now;
+            peers[foundIdx].rssi = rssi;
+            peers[foundIdx].snr = snr;
+            return;
+        }
+
+        if (emptyIdx >= 0) {
+            peers[emptyIdx].active = true;
+            peers[emptyIdx].id = peerId;
+            peers[emptyIdx].lastSeenMs = now;
+            peers[emptyIdx].rssi = rssi;
+            peers[emptyIdx].snr = snr;
+            onlinePeerCount = countActivePeers();
+            Serial.printf("[LORA PEER] Device NODE-%04X ONLINE (RSSI %.1fdBm) -> Online Devices: %d\n",
+                          peerId, rssi, onlinePeerCount);
+            char msg[64];
+            snprintf(msg, sizeof(msg), "Device NODE-%04X ONLINE (Online: %d)", peerId, onlinePeerCount);
+            wifiLoraPushRxText(msg, rssi, snr);
+            syncPeerUi("Peer Online");
+        }
+    }
+
+    void pruneExpiredPeers()
+    {
+        uint32_t now = millis();
+        bool changed = false;
+        uint16_t lostId = 0;
+        for (int i = 0; i < MAX_PEERS; i++) {
+            if (peers[i].active && (now - peers[i].lastSeenMs > PEER_TIMEOUT_MS)) {
+                peers[i].active = false;
+                lostId = peers[i].id;
+                changed = true;
+            }
+        }
+        if (changed) {
+            onlinePeerCount = countActivePeers();
+            Serial.printf("[LORA PEER] Device NODE-%04X OFFLINE (timeout) -> Online Devices: %d\n",
+                          lostId, onlinePeerCount);
+            char msg[64];
+            snprintf(msg, sizeof(msg), "Device NODE-%04X OFFLINE (Online: %d)", lostId, onlinePeerCount);
+            wifiLoraPushRxText(msg, 0.0f, 0.0f);
+            syncPeerUi("RX Ready");
+        }
+    }
+
     void IRAM_ATTR onLoraDio0()
     {
         rxPacketFlag = true;
+    }
+
+    void sendHeartbeatBeacon()
+    {
+        if (!radioReady || voiceIsRecordingForLora()) return;
+        uint8_t hb[4] = {
+            0xA5, 0x5B,
+            (uint8_t)((myShortId >> 8) & 0xFF),
+            (uint8_t)(myShortId & 0xFF)
+        };
+        radio.clearPacketReceivedAction();
+        radio.transmit(hb, sizeof(hb));
+        rxPacketFlag = false;
+        radio.setPacketReceivedAction(onLoraDio0);
+        radio.startReceive();
     }
 
     void ensureSpi3Started()
@@ -72,7 +215,6 @@ namespace {
             digitalWrite(PIN_SD_CS, HIGH);
             pinMode(PIN_LORA_CS, OUTPUT);
             digitalWrite(PIN_LORA_CS, HIGH);
-            // Pass -1 for HW SS so LoRa (CS=15) and MicroSD (CS=6) share SPI3 safely
             spiLora.begin(PIN_LORA_SCK, PIN_LORA_MISO, PIN_LORA_MOSI, -1);
             spi3Started = true;
         }
@@ -96,29 +238,41 @@ namespace {
             return;
         }
 
-        // Check for Voice-over-LoRa packet header: [0xA5, 0x5A, msgId, seqIdx, totalChunks]
-        if (pktLen >= 6 && rxBuf[0] == 0xA5 && rxBuf[1] == 0x5A) {
-            uint8_t msgId       = rxBuf[2];
-            uint8_t seqIdx      = rxBuf[3];
-            uint8_t totalChunks = rxBuf[4];
-            size_t payloadLen   = pktLen - 5;
+        // 1. Heartbeat packet: [0xA5, 0x5B, idHi, idLo]
+        if (pktLen == 4 && rxBuf[0] == 0xA5 && rxBuf[1] == 0x5B) {
+            uint16_t senderId = ((uint16_t)rxBuf[2] << 8) | rxBuf[3];
+            markPeerSeen(senderId, rssi, snr);
+            return;
+        }
 
-            if (seqIdx == 0 || msgId != rxVoiceMsgId) {
+        // 2. Voice-over-LoRa packet: [0xA5, 0x5A, idHi, idLo, msgId, seqIdx, totalChunks, adpcm...]
+        if (pktLen >= 8 && rxBuf[0] == 0xA5 && rxBuf[1] == 0x5A) {
+            uint16_t senderId   = ((uint16_t)rxBuf[2] << 8) | rxBuf[3];
+            uint8_t msgId       = rxBuf[4];
+            uint8_t seqIdx      = rxBuf[5];
+            uint8_t totalChunks = rxBuf[6];
+            size_t payloadLen   = pktLen - 7;
+
+            if (senderId == myShortId) return;
+            markPeerSeen(senderId, rssi, snr);
+
+            if (seqIdx == 0 || msgId != rxVoiceMsgId || senderId != rxVoiceSender) {
+                rxVoiceSender = senderId;
                 rxVoiceMsgId = msgId;
                 rxAdpcmPred = 0;
                 rxAdpcmStepIdx = 0;
-                char note[64];
-                snprintf(note, sizeof(note), "Voice burst #%u (%u pkts)", msgId, totalChunks);
+                char note[72];
+                snprintf(note, sizeof(note), "Voice from NODE-%04X (burst #%u, %u pkts)",
+                         senderId, msgId, totalChunks);
                 wifiLoraPushRxText(note, rssi, snr);
             }
 
-            // Decode 8 kHz ADPCM -> 16 kHz PCM (2x upsample) & push ONLY to Wi-Fi LoRa RX listener
             int16_t pcm16k[760];
             size_t outSamples = 0;
             int16_t prev = (int16_t)rxAdpcmPred;
 
             for (size_t i = 0; i < payloadLen && outSamples + 4 <= 760; i++) {
-                uint8_t byteVal = rxBuf[5 + i];
+                uint8_t byteVal = rxBuf[7 + i];
                 int16_t s0 = imaDecodeNibble(byteVal & 0x0F);
                 pcm16k[outSamples++] = (int16_t)(((int32_t)prev + s0) / 2);
                 pcm16k[outSamples++] = s0;
@@ -130,38 +284,48 @@ namespace {
             }
             wifiAudioPushSamples(pcm16k, outSamples);
 
-            Serial.printf("[LORA RX AUDIO] msg=%u chunk=%u/%u (%uB) | RSSI: %.1f dBm | SNR: %.1f dB\n",
-                          msgId, seqIdx + 1, totalChunks, (unsigned)payloadLen, rssi, snr);
-            displayShowLoraStatus("RX Voice", "WiFi:Playing", displayGetBrightnessPct());
+            Serial.printf("[LORA RX AUDIO] From NODE-%04X msg=%u chunk=%u/%u (%uB) | RSSI: %.1f dBm | SNR: %.1f dB\n",
+                          senderId, msgId, seqIdx + 1, totalChunks, (unsigned)payloadLen, rssi, snr);
+            displayShowLoraStatus(myNodeId, onlinePeerCount, "RX Voice", displayGetBrightnessPct());
             return;
         }
 
-        // Standard Text / Data / SOS Packet
-        rxBuf[pktLen] = '\0';
-        const char *textMsg = (const char *)rxBuf;
-        Serial.printf("[LORA RX DATA] \"%s\" | RSSI: %.1f dBm | SNR: %.1f dB\n", textMsg, rssi, snr);
+        // 3. Framed Text/Data packet: [0xA5, 0x5C, idHi, idLo, ...text]
+        const char *textMsg = nullptr;
+        char formatted[260];
+        if (pktLen >= 5 && rxBuf[0] == 0xA5 && rxBuf[1] == 0x5C) {
+            uint16_t senderId = ((uint16_t)rxBuf[2] << 8) | rxBuf[3];
+            if (senderId == myShortId) return;
+            markPeerSeen(senderId, rssi, snr);
+            rxBuf[pktLen] = '\0';
+            snprintf(formatted, sizeof(formatted), "[NODE-%04X] %s", senderId, (const char *)(rxBuf + 4));
+            textMsg = formatted;
+        } else {
+            rxBuf[pktLen] = '\0';
+            textMsg = (const char *)rxBuf;
+        }
 
-        // Forward received LoRa data to Wi-Fi RX monitor & TFT display
+        Serial.printf("[LORA RX DATA] %s | RSSI: %.1f dBm | SNR: %.1f dB\n", textMsg, rssi, snr);
         wifiLoraPushRxText(textMsg, rssi, snr);
         displayShowVoiceText(textMsg, "LoRa RX Data", 0);
-        displayShowLoraStatus("RX Data", "WiFi:Updated", displayGetBrightnessPct());
+        displayShowLoraStatus(myNodeId, onlinePeerCount, "RX Data", displayGetBrightnessPct());
     }
 }
 
 bool loraInit()
 {
+    initSelfIdentity();
     pinMode(PIN_PTT, INPUT_PULLUP);
     ensureSpi3Started();
 
-    // Ensure shared SPI3 SD card CS is deselected before probing LoRa
     digitalWrite(PIN_SD_CS, HIGH);
 
-    Serial.println("[LORA] Initializing RA-02 (SX1278 433 MHz) on SPI3...");
-    // 433.0 MHz, 250 kHz BW, SF7, CR 4/5, SyncWord 0x12, 17 dBm, 8-symbol preamble
+    Serial.printf("[LORA] Self ID: %s | Initializing RA-02 (SX1278 433 MHz) on SPI3...\n", myNodeId);
     int state = radio.begin(433.0, 250.0, 7, 5, 0x12, 17, 8);
     if (state != RADIOLIB_ERR_NONE) {
         Serial.printf("[LORA] Not detected (err=%d). Connect RA-02 on SPI3 when ready.\n", state);
         radioReady = false;
+        wifiLoraPushStatus(myNodeId, 0, "No LoRa");
         return false;
     }
 
@@ -176,7 +340,10 @@ bool loraInit()
     }
 
     radioReady = true;
-    Serial.println("[LORA] Ready! 433.0 MHz | BW 250kHz | SF7 | RX listening...");
+    onlinePeerCount = 0;
+    nextHeartbeatMs = millis() + 1000 + random(0, 900);
+    wifiLoraPushStatus(myNodeId, 0, "None");
+    Serial.printf("[LORA] Ready! %s | 433.0 MHz | Online Devices: 0\n", myNodeId);
     return true;
 }
 
@@ -186,15 +353,25 @@ bool loraSendText(const char *msg)
         return false;
     }
 
+    size_t msgLen = strlen(msg);
+    if (msgLen > 240) msgLen = 240;
+
+    uint8_t pkt[4 + 240];
+    pkt[0] = 0xA5;
+    pkt[1] = 0x5C;
+    pkt[2] = (uint8_t)((myShortId >> 8) & 0xFF);
+    pkt[3] = (uint8_t)(myShortId & 0xFF);
+    memcpy(&pkt[4], msg, msgLen);
+
     radio.clearPacketReceivedAction();
-    int state = radio.transmit(msg);
+    int state = radio.transmit(pkt, 4 + msgLen);
     rxPacketFlag = false;
     radio.setPacketReceivedAction(onLoraDio0);
     radio.startReceive();
 
     if (state == RADIOLIB_ERR_NONE) {
-        Serial.printf("[LORA TX DATA] Sent: \"%s\"\n", msg);
-        displayShowLoraStatus("TX Data OK", "RX Listening", displayGetBrightnessPct());
+        Serial.printf("[LORA TX DATA] (%s) Sent: \"%s\"\n", myNodeId, msg);
+        displayShowLoraStatus(myNodeId, onlinePeerCount, "TX Data", displayGetBrightnessPct());
         return true;
     }
     Serial.printf("[LORA TX DATA] Failed (err=%d)\n", state);
@@ -222,14 +399,14 @@ bool loraSendVoiceAdpcm(const uint8_t *adpcmData, size_t len)
         return false;
     }
 
-    constexpr size_t CHUNK_PAYLOAD = 180; // 180B ADPCM + 5B header = 185B per LoRa frame
+    constexpr size_t CHUNK_PAYLOAD = 180; // 180B ADPCM + 7B header = 187B per LoRa frame
     uint8_t totalChunks = (uint8_t)((len + CHUNK_PAYLOAD - 1) / CHUNK_PAYLOAD);
     uint8_t msgId = nextVoiceMsgId++;
-    uint8_t pkt[5 + CHUNK_PAYLOAD];
+    uint8_t pkt[7 + CHUNK_PAYLOAD];
 
-    Serial.printf("[LORA TX VOICE] Sending %u bytes (%u packets, msgId=%u)...\n",
-                  (unsigned)len, totalChunks, msgId);
-    displayShowLoraStatus("TX Voice...", "Sending LoRa", displayGetBrightnessPct());
+    Serial.printf("[LORA TX VOICE] (%s) Sending %u bytes (%u packets, msgId=%u)...\n",
+                  myNodeId, (unsigned)len, totalChunks, msgId);
+    displayShowLoraStatus(myNodeId, onlinePeerCount, "TX Voice", displayGetBrightnessPct());
 
     radio.clearPacketReceivedAction();
     bool allOk = true;
@@ -241,19 +418,21 @@ bool loraSendVoiceAdpcm(const uint8_t *adpcmData, size_t len)
 
         pkt[0] = 0xA5;
         pkt[1] = 0x5A;
-        pkt[2] = msgId;
-        pkt[3] = seq;
-        pkt[4] = totalChunks;
-        memcpy(&pkt[5], adpcmData + offset, chunkLen);
+        pkt[2] = (uint8_t)((myShortId >> 8) & 0xFF);
+        pkt[3] = (uint8_t)(myShortId & 0xFF);
+        pkt[4] = msgId;
+        pkt[5] = seq;
+        pkt[6] = totalChunks;
+        memcpy(&pkt[7], adpcmData + offset, chunkLen);
 
-        int state = radio.transmit(pkt, 5 + chunkLen);
+        int state = radio.transmit(pkt, 7 + chunkLen);
         if (state != RADIOLIB_ERR_NONE) {
             allOk = false;
             Serial.printf("[LORA TX VOICE] Chunk %u/%u failed (err=%d)\n", seq + 1, totalChunks, state);
             break;
         }
         offset += chunkLen;
-        delay(2); // Yield cleanly between chunks
+        delay(2);
     }
 
     rxPacketFlag = false;
@@ -261,7 +440,7 @@ bool loraSendVoiceAdpcm(const uint8_t *adpcmData, size_t len)
     radio.startReceive();
 
     Serial.printf("[LORA TX VOICE] %s -> back in RX mode.\n", allOk ? "Done" : "Aborted");
-    displayShowLoraStatus(allOk ? "TX Voice OK" : "TX Failed", "RX Listening", displayGetBrightnessPct());
+    displayShowLoraStatus(myNodeId, onlinePeerCount, allOk ? "TX OK" : "TX Fail", displayGetBrightnessPct());
     return allOk;
 }
 
@@ -276,22 +455,26 @@ void loraUpdate()
         handleIncomingPacket();
     }
 
-    // PTT button (GPIO 0):
-    //   Hold >= 250 ms -> record INMP441 mic audio & send over LoRa on release
-    //   Short tap (< 250 ms) -> send quick text data ping over LoRa
+    pruneExpiredPeers();
+
+    if ((int32_t)(millis() - nextHeartbeatMs) >= 0) {
+        sendHeartbeatBeacon();
+        nextHeartbeatMs = millis() + 5000 + random(0, 1200);
+    }
+
     bool pttPressed = (digitalRead(PIN_PTT) == LOW);
     if (pttPressed && !lastPttPressed) {
         pttPressStartMs = millis();
         voiceStartLoraRecord();
         Serial.println("[PTT] Pressed -> Recording mic for LoRa...");
-        displayShowLoraStatus("PTT: REC...", "Hold=Voice", displayGetBrightnessPct());
+        displayShowLoraStatus(myNodeId, onlinePeerCount, "PTT REC", displayGetBrightnessPct());
     } else if (!pttPressed && lastPttPressed) {
         uint32_t heldMs = millis() - pttPressStartMs;
         size_t adpcmBytes = 0;
         const uint8_t *adpcmData = voiceStopLoraRecord(&adpcmBytes);
 
         if (heldMs < 250 || adpcmBytes < 40) {
-            loraSendText("PING:POCKET_NODE");
+            loraSendText("PING");
         } else {
             loraSendVoiceAdpcm(adpcmData, adpcmBytes);
         }
@@ -302,6 +485,31 @@ void loraUpdate()
 bool loraIsReady()
 {
     return radioReady;
+}
+
+const char *loraGetSelfId()
+{
+    initSelfIdentity();
+    return myNodeId;
+}
+
+int loraGetOnlineCount()
+{
+    return onlinePeerCount;
+}
+
+void loraPrintPeers()
+{
+    initSelfIdentity();
+    Serial.printf("\n[LORA PEERS] Self: %s | Online Devices: %d\n", myNodeId, onlinePeerCount);
+    for (int i = 0; i < MAX_PEERS; i++) {
+        if (peers[i].active) {
+            uint32_t ageSec = (millis() - peers[i].lastSeenMs) / 1000;
+            Serial.printf("  - NODE-%04X | RSSI: %.1f dBm | SNR: %.1f dB | Last seen: %lus ago\n",
+                          peers[i].id, peers[i].rssi, peers[i].snr, (unsigned long)ageSec);
+        }
+    }
+    Serial.println();
 }
 
 SPIClass &loraGetSpiBus()

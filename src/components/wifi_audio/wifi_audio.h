@@ -23,6 +23,11 @@ void wifiAudioPushSamples(const int16_t *monoSamples, size_t sampleCount);
 void wifiLoraPushRxText(const char *msg, float rssi, float snr);
 
 /**
+ * @brief Update self device ID & online LoRa peer count shown in the Wi-Fi monitor UI.
+ */
+void wifiLoraPushStatus(const char *selfId, int onlineCount, const char *peerList);
+
+/**
  * @brief Handle HTTP + WebSocket clients (runs on Core 0 task).
  */
 void wifiAudioUpdate();

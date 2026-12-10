@@ -39,6 +39,21 @@ bool loraSendVoiceAdpcm(const uint8_t *adpcmData, size_t len);
 bool loraIsReady();
 
 /**
+ * @brief Returns this device's auto-generated unique ID (e.g., "NODE-CFF4") from eFuse MAC.
+ */
+const char *loraGetSelfId();
+
+/**
+ * @brief Returns number of other LoRa Pocket Nodes currently detected online (0, 1, ...).
+ */
+int loraGetOnlineCount();
+
+/**
+ * @brief Print self ID and all currently online peers to Serial Monitor.
+ */
+void loraPrintPeers();
+
+/**
  * @brief Initialize shared SPI3 bus once (safe to call multiple times) and return it.
  */
 SPIClass &loraGetSpiBus();

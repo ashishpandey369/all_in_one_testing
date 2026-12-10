@@ -24,9 +24,11 @@ namespace {
     volatile size_t ringTail = 0;
     portMUX_TYPE ringMux = portMUX_INITIALIZER_UNLOCKED;
 
-    // Single-slot text queue for LoRa RX messages -> Core 0 WebSocket broadcast
-    char pendingRxText[220] = {0};
+    // Text/Status queues -> Core 0 WebSocket broadcast
+    char pendingRxText[240] = {0};
     volatile bool hasPendingRxText = false;
+    char latestStatusLine[160] = "STATUS:NODE-????|0|None";
+    volatile bool hasPendingStatus = false;
     portMUX_TYPE textMux = portMUX_INITIALIZER_UNLOCKED;
 
     constexpr size_t CHUNK_SAMPLES = 512;
@@ -43,7 +45,9 @@ namespace {
     body{font-family:system-ui,sans-serif;background:#0b1220;color:#e2e8f0;text-align:center;padding:20px 14px;margin:0}
     .card{max-width:460px;margin:auto;background:#162033;border-radius:16px;padding:22px;box-shadow:0 8px 24px rgba(0,0,0,.45)}
     h2{margin:0 0 6px;color:#38bdf8}
-    p.sub{margin:0 0 16px;color:#94a3b8;font-size:14px}
+    p.sub{margin:0 0 12px;color:#94a3b8;font-size:14px}
+    .pill{display:inline-block;padding:6px 12px;border-radius:999px;font-size:13px;font-weight:700;margin-bottom:14px;background:#1e293b;color:#cbd5e1}
+    .pill.online{background:#064e3b;color:#6ee7b7}
     button{background:#22c55e;color:#052e16;border:none;border-radius:12px;padding:14px 24px;font-size:17px;font-weight:700;cursor:pointer;width:100%}
     button.stop{background:#ef4444;color:#fff}
     #status{margin-top:12px;color:#94a3b8;font-size:14px}
@@ -57,6 +61,7 @@ namespace {
   <div class="card">
     <h2>Pocket Node — LoRa RX</h2>
     <p class="sub">Listening ONLY to packets &amp; voice received over 433 MHz LoRa</p>
+    <div id="peerBadge" class="pill">Self: -- | Online Devices: 0</div>
     <button id="btn" onclick="toggle()">Connect &amp; Listen to LoRa RX</button>
     <div class="bar-bg"><div id="bar"></div></div>
     <div id="status">Disconnected</div>
@@ -75,6 +80,15 @@ namespace {
       d.className='line';
       d.textContent=new Date().toLocaleTimeString()+' — '+txt;
       el.prepend(d);
+    }
+    function updateBadge(raw){
+      const parts=raw.slice(7).split('|');
+      const selfId=parts[0]||'NODE';
+      const cnt=parseInt(parts[1]||'0',10);
+      const peers=parts[2]||'None';
+      const b=document.getElementById('peerBadge');
+      b.textContent='Self: '+selfId+' | Online Devices: '+cnt+(cnt>0?' ('+peers+')':'');
+      b.className=cnt>0?'pill online':'pill';
     }
 
     function toggle(){
@@ -109,6 +123,7 @@ namespace {
       ws.onclose=()=>{ document.getElementById('status').textContent='Disconnected'; if(running) stop(); };
       ws.onmessage=(ev)=>{
         if(typeof ev.data === 'string'){
+          if(ev.data.startsWith('STATUS:')){ updateBadge(ev.data); return; }
           addLog(ev.data);
           return;
         }
@@ -147,6 +162,7 @@ namespace {
         switch (type) {
             case WStype_CONNECTED:
                 connectedClients++;
+                hasPendingStatus = true; // Send current Online count immediately to new client
                 Serial.printf("[WIFI RX] Listener #%u connected (%u total)\n", num, connectedClients);
                 break;
             case WStype_DISCONNECTED:
@@ -165,9 +181,17 @@ namespace {
             wsServer.loop();
 
             if (connectedClients > 0) {
-                // 1. Forward any received LoRa text/data message
+                if (hasPendingStatus) {
+                    char stCopy[160];
+                    portENTER_CRITICAL(&textMux);
+                    snprintf(stCopy, sizeof(stCopy), "%s", latestStatusLine);
+                    hasPendingStatus = false;
+                    portEXIT_CRITICAL(&textMux);
+                    wsServer.broadcastTXT(stCopy);
+                }
+
                 if (hasPendingRxText) {
-                    char msgCopy[220];
+                    char msgCopy[240];
                     portENTER_CRITICAL(&textMux);
                     snprintf(msgCopy, sizeof(msgCopy), "%s", pendingRxText);
                     hasPendingRxText = false;
@@ -175,7 +199,6 @@ namespace {
                     wsServer.broadcastTXT(msgCopy);
                 }
 
-                // 2. Forward any decoded LoRa voice audio samples
                 for (int pass = 0; pass < 4; pass++) {
                     size_t available = 0;
                     portENTER_CRITICAL(&ringMux);
@@ -206,7 +229,7 @@ const char *wifiAudioInit()
     if (WIFI_SSID && WIFI_SSID[0] != '\0') {
         Serial.printf("[WIFI RX] Connecting to Wi-Fi '%s'...\n", WIFI_SSID);
         WiFi.mode(WIFI_STA);
-        WiFi.setTxPower(WIFI_POWER_11dBm); // Lower TX spike prevents USB/BD140 brownouts
+        WiFi.setTxPower(WIFI_POWER_11dBm);
         WiFi.begin(WIFI_SSID, WIFI_PASS);
 
         uint32_t t0 = millis();
@@ -223,7 +246,7 @@ const char *wifiAudioInit()
     if (!connectedSta) {
         WiFi.mode(WIFI_AP);
         WiFi.softAP(AP_SSID, AP_PASS);
-        WiFi.setTxPower(WIFI_POWER_11dBm); // Cap AP TX power to keep current draw safe
+        WiFi.setTxPower(WIFI_POWER_11dBm);
         snprintf(ipStr, sizeof(ipStr), "%s", WiFi.softAPIP().toString().c_str());
         Serial.printf("[WIFI RX] Hotspot started (LoRa RX only)! Wi-Fi: '%s' | Pass: '%s' | Open: http://%s\n",
                       AP_SSID, AP_PASS, ipStr);
@@ -268,6 +291,17 @@ void wifiLoraPushRxText(const char *msg, float rssi, float snr)
     snprintf(pendingRxText, sizeof(pendingRxText), "[LoRa RX | RSSI %.1fdBm | SNR %.1fdB] %s",
              rssi, snr, msg);
     hasPendingRxText = true;
+    portEXIT_CRITICAL(&textMux);
+}
+
+void wifiLoraPushStatus(const char *selfId, int onlineCount, const char *peerList)
+{
+    portENTER_CRITICAL(&textMux);
+    snprintf(latestStatusLine, sizeof(latestStatusLine), "STATUS:%s|%d|%s",
+             selfId ? selfId : "NODE",
+             onlineCount,
+             (peerList && peerList[0]) ? peerList : "None");
+    hasPendingStatus = true;
     portEXIT_CRITICAL(&textMux);
 }
 

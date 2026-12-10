@@ -1,6 +1,7 @@
 #include "power.h"
 #include "pins.h"
 #include "components/display/display.h"
+#include "components/lora/lora_radio.h"
 #include <Arduino.h>
 #include <Adafruit_NeoPixel.h>
 
@@ -178,7 +179,7 @@ void powerUpdate()
                     displayWake();
                 }
                 displaySetBrightnessPct(nextPct);
-                displayShowLoraStatus("RX Ready", "WiFi:LoRa-RX", nextPct);
+                displayShowLoraStatus(loraGetSelfId(), loraGetOnlineCount(), "RX", nextPct);
                 setStatusColor(0, 40, 0); // Dim green: active
                 Serial.printf("[DISPLAY] Brightness -> %u%%\n", nextPct);
             }
