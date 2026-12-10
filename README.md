@@ -1,235 +1,215 @@
-# ESP32 Component Pinout Reference
+# Pocket Node — ESP32-S3 N16R8 Hardware & Pinout Architecture
 
-This document records the pin assignments extracted from the **Pocket_Node** firmware. It is intended as the wiring reference for connecting and testing the Pocket_Node components.
+This document is the master component specification, pinout mapping, power architecture, and circuit assembly guide for the **Pocket Node** handheld device.
 
-> **Board warning:** Pocket_Node's `platformio.ini` targets `esp32dev` (classic ESP32), not ESP32-S3. The GPIO numbers below are the original Pocket_Node assignments. Do not wire them to an ESP32-S3 until the pin mapping has been checked against the exact S3 board and its flash/PSRAM pin usage.
-
-## 1. TFT Display — ILI9341 (VSPI)
-
-| ESP32 GPIO | Display pin |
-|---|---|
-| GPIO 19 | MISO |
-| GPIO 23 | MOSI |
-| GPIO 18 | SCLK / SCK |
-| GPIO 5 | CS |
-| GPIO 2 | DC |
-| GPIO 4 | RST |
-| 3.3V | VCC / logic supply (check display board specification) |
-| GND | GND |
-
-## 2. microSD Card Module — HSPI
-
-| ESP32 GPIO | SD module pin |
-|---|---|
-| GPIO 32 | MISO |
-| GPIO 13 | MOSI |
-| GPIO 14 | SCK / CLK |
-| GPIO 33 | CS |
-| 3.3V | VCC (check module specification) |
-| GND | GND |
-
-## 3. PCF8575 I/O Expander — Keypad I²C
-
-| ESP32 GPIO | PCF8575 pin |
-|---|---|
-| GPIO 21 | SDA |
-| GPIO 22 | SCL |
-| 3.3V | VCC (recommended for direct ESP32 logic compatibility) |
-| GND | GND |
-
-The PCF8575 I²C address in the Pocket_Node code is `0x20` (normally A0, A1 and A2 LOW).
-
-### Keypad matrix connections on PCF8575
-
-These are **PCF8575 port pins**, not ESP32 GPIO pins.
-
-| Keypad signal | PCF8575 pin |
-|---|---|
-| Row 1 (ROW_PINS[0]) | P3 |
-| Row 2 (ROW_PINS[1]) | P11 |
-| Row 3 (ROW_PINS[2]) | P5 |
-| Row 4 (ROW_PINS[3]) | P6 |
-| Row 5 (ROW_PINS[4]) | P8 |
-| Row 6 (ROW_PINS[5]) | P2 |
-| Row 7 (ROW_PINS[6]) | P13 |
-| Row 8 (ROW_PINS[7]) | P14 |
-| Column 1 (COL_PINS[0]) | P10 |
-| Column 2 (COL_PINS[1]) | P7 |
-| Column 3 (COL_PINS[2]) | P0 |
-| Column 4 (COL_PINS[3]) | P1 |
-| Column 5 (COL_PINS[4]) | P9 |
-| Column 6 (COL_PINS[5]) | P4 |
-| Column 7 (COL_PINS[6]) | P12 |
-| Not assigned in keypad arrays | P15 |
-
-## 4. RDA5807M FM Radio Module — I²C
-
-| ESP32 GPIO | Radio module pin |
-|---|---|
-| GPIO 21 | SDA |
-| GPIO 22 | SCL |
-| 3.3V | VCC (check module specification) |
-| GND | GND |
-| Antenna | ANT |
-
-The radio shares the same I²C bus as the PCF8575. The firmware probes radio addresses `0x10` and `0x11`; do not give the radio a separate set of SDA/SCL GPIOs.
-
-## 5. LoRa Module — SPI
-
-The LoRa pin assignments are defined in `src/apps/messages/messages_config.h`. The LoRa module shares the display's VSPI clock/data lines.
-
-| ESP32 GPIO | LoRa module pin |
-|---|---|
-| GPIO 18 | SCK |
-| GPIO 19 | MISO |
-| GPIO 23 | MOSI |
-| GPIO 26 | NSS / CS |
-| GPIO 27 | RESET / RST |
-| GPIO 16 | DIO0 |
-| 3.3V | VCC (use a 3.3V-compatible LoRa module) |
-| GND | GND |
-
-The configured frequency is 433 MHz in the current source. Confirm that the module and antenna are designed for the permitted frequency band in your region before transmitting.
-
-## 6. Battery Voltage Measurement
-
-| ESP32 GPIO | Battery circuit connection |
-|---|---|
-| GPIO 35 | Voltage-divider output / ADC input |
-| GND | Battery negative / circuit ground |
-
-The source code assumes a 100 kΩ / 100 kΩ divider (ratio 2:1). **Do not connect a Li-ion cell directly to GPIO 35.** The ADC input must remain within the ESP32's allowed voltage range.
-
-## 7. SIM Detection
-
-| ESP32 GPIO | SIM detection circuit |
-|---|---|
-| GPIO 34 | SIM_DET output |
-| GND | Common ground |
-
-GPIO 34 is configured as `INPUT_PULLUP` in the source. On the classic ESP32, GPIO 34 is input-only and does not have an internal pull-up. Use an external pull-up resistor to 3.3V if the detection circuit requires one.
+* **Target Microcontroller:** ESP32-S3-DevKitC-1-N16R8 (16 MB Octal Flash, 8 MB Octal PSRAM)
+* **Master Pin Configuration Header:** [include/pins.h](file:///d:/5th_sem/projects/test_components/include/pins.h)
+* **Framework:** Arduino / PlatformIO (`espressif32`)
 
 ---
 
-## 8. ESP32 GPIOs Already Assigned in Pocket_Node
+## 1. Master Component, Pinout & Wiring Table
 
-The following GPIOs are used by the source firmware:
+This unified master table details every module, pin assignment, power rail, required capacitor/filter, and operating principle across the entire Pocket Node system.
 
-`GPIO 2, 4, 5, 13, 14, 16, 18, 19, 21, 22, 23, 26, 27, 32, 33, 34, 35`
-
-Shared buses are intentional:
-- GPIO 18 / 19 / 23 are shared by the TFT display and LoRa SPI.
-- GPIO 21 / 22 are shared by the PCF8575 keypad expander and RDA5807M radio I²C bus.
-
-## 9. Not Connected / Available GPIOs — Classic ESP32-WROOM DevKit
-
-Based on the pins used above and a common classic ESP32-WROOM DevKit pinout, these GPIOs are not assigned by the current Pocket_Node source:
-
-| Available ESP32 GPIO | Notes |
-|---|---|
-| GPIO 0 | Boot-strapping pin; use carefully |
-| GPIO 1 | UART0 TX; used for serial output/programming |
-| GPIO 3 | UART0 RX; used for serial programming |
-| GPIO 12 | Boot-strapping pin; avoid external circuits that force an incorrect boot level |
-| GPIO 15 | Boot-strapping pin; use carefully |
-| GPIO 17 | Available general-purpose GPIO on many WROOM DevKit boards |
-| GPIO 25 | Available general-purpose GPIO on many WROOM DevKit boards |
-| GPIO 36 | Input-only; no internal pull-up or pull-down |
-| GPIO 39 | Input-only; no internal pull-up or pull-down |
-
-### Pins to avoid or verify
-
-- GPIO 6–11 are normally connected to the module's SPI flash and should not be used as ordinary GPIO.
-- GPIO 34–39 are input-only on the classic ESP32. GPIO 34 and 35 are already assigned above.
-- GPIO 0, 2, 5, 12 and 15 are boot-strapping pins; attached hardware can prevent normal boot if it drives the wrong level.
-- GPIO 1 and 3 are used by the USB-to-UART serial interface on common DevKit boards.
-- The exact pins exposed depend on the ESP32 module and development board.
-
-**Important for the current ESP32-S3 keypad test:** the test sketch in this repository currently uses **ESP32-S3 GPIO 8 (SDA) and GPIO 9 (SCL)**. That is separate from the original Pocket_Node classic ESP32 bus assignment of GPIO 21 (SDA) and GPIO 22 (SCL). Keep the wiring matched to the board and firmware you are actually flashing.
+| Subsystem / Module | Module Pin Label | Target Connection (ESP32-S3 / Rail) | Signal / Interface Type | Voltage Rail | Required Capacitors & Passives | Working Principle & Function in System |
+| :--- | :--- | :--- | :---: | :---: | :--- | :--- |
+| **Power Supply & Boost** | `BAT+` | Li-ion Battery Positive (+) | DC Power Input | 3.0V – 4.2V | Solder direct heavy gauge wire (≥22 AWG) | Single-cell 3.7V Li-ion battery (18650 / LiPo) power input to Power Bank boost converter. |
+| | `BAT-` | Li-ion Battery Negative (-) | Battery Ground | 0V | Solder direct heavy gauge wire (≥22 AWG) | Battery negative terminal connection to Power Bank module ground. |
+| | `5V OUT` | ESP32-S3 `5V` (VIN) & MAX98357A `VIN` | Regulated DC Rail | +5.0V Boost | **1000 µF / 16V Electrolytic + 100 nF Ceramic** | Powers the ESP32-S3 internal 3.3V LDO and delivers high instantaneous current to the 3.2W Class-D audio amplifier. |
+| | `GND OUT` | System Ground Bus | System Ground | 0V | Star ground topology to battery/boost | Common ground return path for all modules and signals in the handheld system. |
+| **Battery Voltage Monitor** | `Battery (+)` | 100 kΩ Resistor (R1 Top) | Analog Voltage Sense | 3.0V – 4.2V | 100 kΩ 1% metal film resistor | High-side sensing connection directly to battery positive terminal before boost converter. |
+| | `Divider Center Tap`| **ESP32-S3 GPIO 4** | ADC1 Channel 3 | 1.5V – 2.1V | **100 nF Ceramic Capacitor** to GND | Cuts battery voltage in half ($V_{\text{ADC}} = V_{\text{BAT}} / 2$, max 2.10V at 4.2V full charge). 100 nF cap eliminates boost switching ripple for stable ADC readings. |
+| | `Divider Bottom` | System Ground Bus | Divider Ground Reference | 0V | 100 kΩ 1% metal film resistor | Low-side divider resistor completing the 2:1 precision voltage divider to ground. |
+| **Color Display (ILI9341 2.8")** | `VCC` | ESP32-S3 3.3V Pin | Power Supply Input | 3.3V *(Strictly 3.3V)* | **100 nF Ceramic Capacitor** to GND | Powers display logic and controller. **J1 solder jumper on display back is bridged**, bypassing onboard AMS1117-3.3 regulator. |
+| | `GND` | System Ground Bus | Ground Reference | 0V | Common ground | Display ground reference. |
+| | `CS` | **ESP32-S3 GPIO 10** | Hardware SPI2 Chip Select | 3.3V Logic | None | Active-LOW chip select; pulled LOW by SPI driver when updating display graphics. |
+| | `RESET / RST` | **ESP32-S3 GPIO 8** | Hardware Reset Line | 3.3V Logic | None | Active-LOW reset pulse; driven LOW for 100 ms on startup to reliably initialize the ILI9341 silicon controller. |
+| | `DC / RS` | **ESP32-S3 GPIO 9** | Data / Command Select | 3.3V Logic | None | Selects register command (LOW) or display pixel buffer / arguments (HIGH). |
+| | `SDI (MOSI)` | **ESP32-S3 GPIO 11** | Hardware SPI2 MOSI | 3.3V Logic | None | High-speed master data output; streams full-color GUI frames, menus, and text at 16 MHz. |
+| | `SCK` | **ESP32-S3 GPIO 12** | Hardware SPI2 Clock | 3.3V Logic | None | SPI clock generated by the ESP32-S3 hardware SPI2 (FSPI) peripheral. |
+| | `LED / BL` | **BC547 Emitter** (Pin 3) | Backlight Anode | 0V – 3.2V PWM | Connected directly to BC547 Emitter | Delivers variable switched current to the display backlight LEDs for dimming. |
+| | `SDO (MISO)` | **ESP32-S3 GPIO 13** | Hardware SPI2 MISO | 3.3V Logic | None | Master In Slave Out line; reads display silicon ID and status registers. |
+| **Display Backlight Driver** | `BC547 Collector` | ESP32-S3 3.3V Pin | Transistor Power Input | 3.3V Rail | None | Switched current source for display backlight LEDs (~60–80 mA at 100% brightness). |
+| | `BC547 Base` | **ESP32-S3 GPIO 7** | LEDC PWM Brightness Control| 3.3V Logic | **1 kΩ Resistor** between GPIO 7 & Base | ESP32 LEDC PWM (5 kHz, 8-bit, 0–255) modulates base current for smooth flicker-free dimming. 1 kΩ protects GPIO from overcurrent. |
+| | `BC547 Emitter` | Display `LED / BL` Pin | Backlight Drive Output | 0V – 3.2V PWM | Direct connection to Display Pin 8 | When GPIO 7 is driven LOW (0), transistor turns completely OFF (0 mA) for deep sleep power savings. |
+| **3W Audio Amplifier (MAX98357A)**| `VIN` | **+5.0V Boost Rail** | Power Supply Input | +5.0V Boost | **470 µF / 16V Electrolytic + 100 nF Ceramic** | Powered by 5V for maximum audio loudness (3.2W into 4Ω vs 0.8W on 3.3V). 470 µF cap buffers Class-D switching transients and kills speaker buzz. |
+| | `GND` | System Ground Bus | Audio Ground Reference | 0V | Common ground | Power ground return for audio amplifier. |
+| | `DIN` | **ESP32-S3 GPIO 47** | I2S Serial Audio Data Out | 3.3V Logic | None | Streams 16-bit / 24-bit digital PCM audio samples from ESP32 to DAC. |
+| | `BCLK` | **ESP32-S3 GPIO 42** | Shared I2S Bit Clock | 3.3V Logic | Shared line with INMP441 Mic | Continuous high-speed serial clock synchronizing audio bit streaming. |
+| | `LRC / WS` | **ESP32-S3 GPIO 41** | Shared I2S Word Select | 3.3V Logic | Shared line with INMP441 Mic | Frame clock / word select switching between Left and Right audio channels. |
+| | `SD_MODE (SD)` | **ESP32-S3 GPIO 46** | Mute & Shutdown Control | 3.3V Logic | Internal pull-down | **Hardware Mute:** LOW = 0.015 µA ultra-low power shutdown (eliminates boot pops/hiss); HIGH = active speaker playback. |
+| | `GAIN` | *Leave Floating (Unconnected)* | Gain Configuration | Floating | Default internal 100 kΩ pull-up | Sets default **12 dB gain**. (Tying to GND sets 9 dB; tying to VDD sets 15 dB). |
+| | `SPK+ / SPK−` | Speaker Terminals (+ / -) | Bridge-Tied Load (BTL) Audio| Differential Out | Short twisted-pair wiring | Directly drives 4Ω 3W or 8Ω 2W dynamic speaker without bulky DC blocking capacitors. |
+| **Digital MEMS Mic (INMP441)** | `VDD` | ESP32-S3 3.3V Pin | Power Supply Input | 3.3V *(Strictly 3.3V)* | **10 µF Electrolytic + 100 nF Ceramic** | Powers internal MEMS acoustic sensor and 24-bit I2S ADC. Clean decoupling prevents RF and boost whine in audio stream. |
+| | `GND` | System Ground Bus | Audio Ground Reference | 0V | Common ground | Microphone ground reference. |
+| | `SD` | **ESP32-S3 GPIO 5** | I2S Serial Audio Data In | 3.3V Logic | None | Streams 24-bit digital PCM audio samples directly into ESP32 DMA buffer for walkie-talkie voice & recordings. |
+| | `SCK` | **ESP32-S3 GPIO 42** | Shared I2S Bit Clock | 3.3V Logic | Shared line with MAX98357A DAC | Bit clock input synchronized from ESP32 master clock. |
+| | `WS` | **ESP32-S3 GPIO 41** | Shared I2S Word Select | 3.3V Logic | Shared line with MAX98357A DAC | Word select clock synchronized from ESP32 master clock. |
+| | `L/R` | System Ground Bus | Channel Selection | 0V (GND) | Hardwire directly to GND | Pulling L/R to GND configures the INMP441 to output data on the Left audio channel. |
+| **LoRa Transceiver (RA-02 / SX1278)**| `3.3V` | ESP32-S3 3.3V Pin | RF Power Supply Input | 3.3V *(Max 3.7V)* | **100 µF / 16V Electrolytic + 100 nF Ceramic** | Powers RF synthesizer and 20 dBm power amplifier. Absorbs 120 mA transmit current spikes to prevent ESP32 brownout. |
+| | `GND` | System Ground Bus | RF & Digital Ground | 0V | Common ground | Ground return for RF transmitter and receiver. |
+| | `SCK` | **ESP32-S3 GPIO 18** | Shared SPI3 Clock | 3.3V Logic | Shared line with microSD card | High-speed SPI clock line (configured at 8–10 MHz). |
+| | `MOSI` | **ESP32-S3 GPIO 17** | Shared SPI3 MOSI | 3.3V Logic | Shared line with microSD card | Master Out Slave In line for writing configuration registers and TX FIFO packets. |
+| | `MISO` | **ESP32-S3 GPIO 16** | Shared SPI3 MISO | 3.3V Logic | Shared line with microSD card | Master In Slave Out line for reading RX FIFO packets and status registers. |
+| | `NSS (CS)` | **ESP32-S3 GPIO 15** | Dedicated LoRa Chip Select | 3.3V Logic | None | Dedicated active-LOW chip select for SX1278 transceiver. |
+| | `RESET` | **ESP32-S3 GPIO 14** | Hardware Reset Line | 3.3V Logic | None | Active-LOW hardware reset line; driven LOW to hard reset SX1278 during boot. |
+| | `DIO0` | **ESP32-S3 GPIO 21** | Primary Hardware Interrupt | 3.3V Logic | None | Triggers ESP32 interrupt on `RxDone` (packet received) and `TxDone` (packet transmitted). |
+| | `DIO1` | **ESP32-S3 GPIO 3** | Secondary Hardware Interrupt| 3.3V Logic | None | Triggers on `RxTimeout` and `CAD` (Channel Activity Detection, ensures clear channel before TX). |
+| | `DIO2` | **ESP32-S3 GPIO 38** | Tertiary Hardware Interrupt | 3.3V Logic | None | Triggers on Frequency Hopping (FHSS) and FSK sync detection. |
+| **microSD Card Reader Module** | `VCC` | 5.0V or 3.3V Rail | Power Supply Input | 5.0V (or 3.3V) | **100 nF Ceramic Capacitor** to GND | Powers microSD card memory controller. (Use 5V if module has onboard 3.3V LDO). |
+| | `GND` | System Ground Bus | Ground Reference | 0V | Common ground | SD card ground return. |
+| | `SCK` | **ESP32-S3 GPIO 18** | Shared SPI3 Clock | 3.3V Logic | Shared line with LoRa | Shared SPI clock bus. |
+| | `MOSI` | **ESP32-S3 GPIO 17** | Shared SPI3 MOSI | 3.3V Logic | Shared line with LoRa | Shared SPI data bus to SD card. |
+| | `MISO` | **ESP32-S3 GPIO 16** | Shared SPI3 MISO | 3.3V Logic | Shared line with LoRa | Shared SPI data bus from SD card. |
+| | `CS` | **ESP32-S3 GPIO 6** | Dedicated SD Chip Select | 3.3V Logic | None | Dedicated active-LOW SD card chip select (keeps LoRa and SD bus traffic isolated). |
+| **Matrix Keypad (PCF8575 Expander)**| `VCC` | ESP32-S3 3.3V Pin | Power Supply Input | 3.3V Rail | **100 nF Ceramic Capacitor** to GND | Powers PCF8575 16-bit I2C I/O expander. |
+| | `GND` | System Ground Bus | Ground Reference | 0V | Common ground | Expander ground reference. |
+| | `SDA` | **ESP32-S3 GPIO 1** | Shared I2C Data Bus | 3.3V Logic | 4.7 kΩ pull-up to 3.3V (usually onboard) | Bidirectional I2C serial data line (PCF8575 I2C address: `0x20`). |
+| | `SCL` | **ESP32-S3 GPIO 2** | Shared I2C Clock Bus | 3.3V Logic | 4.7 kΩ pull-up to 3.3V (usually onboard) | I2C clock line running at 100 kHz. |
+| | `P0 – P14` | Keypad Matrix Pins | 8 Rows x 7 Columns | 3.3V Logic | None | Scans 56 tactile keys: P3, P11, P5, P6, P8, P2, P13, P14 (Rows 1–8) and P10, P7, P0, P1, P9, P4, P12 (Cols 1–7). |
+| **FM Broadcast Radio (RDA5807M)** | `VCC` | ESP32-S3 3.3V Pin | Power Supply Input | 3.3V *(Strictly 3.3V)* | **100 nF Ceramic Capacitor** to GND | Powers RDA5807M FM tuner IC. |
+| | `GND` | System Ground Bus | Ground Reference | 0V | Common ground | Radio ground return. |
+| | `SDA` | **ESP32-S3 GPIO 1** | Shared I2C Data Bus | 3.3V Logic | Shared line with PCF8575 | I2C data communication (Primary address: `0x10`). |
+| | `SCL` | **ESP32-S3 GPIO 2** | Shared I2C Clock Bus | 3.3V Logic | Shared line with PCF8575 | I2C clock line. |
+| | `ANT` | 75 cm Wire Antenna | RF Antenna Input | High-Z RF | 75 cm wire or telescopic whip | Captures FM broadcast signals across 76–108 MHz band. |
+| **GPS Receiver (u-blox NEO-6M)** | `VCC` | 5.0V Boost Rail (or 3.3V) | Power Supply Input | 5.0V (or 3.3V) | **100 nF Ceramic Capacitor** to GND | Powers GPS receiver and onboard active patch antenna. |
+| | `GND` | System Ground Bus | Ground Reference | 0V | Common ground | GPS ground return. |
+| | `TX` | **ESP32-S3 GPIO 39** | Hardware UART RX | 3.3V Logic | None | GPS TX line transmits NMEA 0183 sentences (GPRMC, GPGGA) at 9600 baud into ESP32 Hardware RX. |
+| | `RX` | **ESP32-S3 GPIO 40** | Hardware UART TX | 3.3V Logic | None | ESP32 Hardware TX line sends UBX configuration packets to GPS RX at 9600 baud. |
+| **Push-To-Talk (PTT) Switch** | `Switch Pin 1` | **ESP32-S3 GPIO 0** | Digital Button Input | 3.3V Logic | Internal `INPUT_PULLUP` enabled | When pressed, pulls GPIO 0 LOW to GND, triggering walkie-talkie voice record & LoRa transmit. |
+| | `Switch Pin 2` | System Ground Bus | Switch Ground Return | 0V | Common ground | Direct connection to system ground. |
+| **Onboard RGB Status LED** | `DIN` | **ESP32-S3 GPIO 48** | Single-Wire NeoPixel | 3.3V Logic | Built-in on DevKitC-1 board | Built-in WS2812 addressable RGB LED indicating system states (Idle, LoRa TX, LoRa RX, Battery Alert). |
 
 ---
 
-## Firmware source references
+## 2. Hardware Safety Rules (ESP32-S3 N16R8)
 
-The pin assignments above were read from these Pocket_Node files:
+> [!CAUTION]
+> 1. **GPIO 26 through GPIO 37 are strictly LOCKED internally:**  
+>    On the **N16R8** chip variant, these 12 pins are permanently wired to the internal 16MB Octal Flash and 8MB Octal PSRAM. **Never connect any external wire or component to GPIO 26–37.**
+> 2. **Strapping Pins:**  
+>    `GPIO 0` (boot mode) and `GPIO 45` (VDD_SPI voltage) must remain in their default logic states at boot. `GPIO 0` is only used as an active-low Push-To-Talk button after boot.
+> 3. **Native USB Pins:**  
+>    `GPIO 19` (D−) and `GPIO 20` (D+) are reserved for the ESP32-S3 internal USB JTAG/CDC peripheral.
 
-- `src/TFT_eSPI_Setup.h` — TFT display SPI pins
-- `src/drivers/sdcard/sdcard.cpp` — SD card HSPI pins
-- `src/main.cpp` — I²C bus pins
-- `src/drivers/keypad/keypad.cpp` — PCF8575 address and keypad matrix port pins
-- `src/apps/radio/radio.cpp` — RDA5807M I²C detection
-- `src/apps/messages/messages_config.h` — LoRa SPI and control pins
-- `src/drivers/battery/battery.cpp` — battery ADC pin and divider
-- `src/drivers/sim/sim.cpp` — SIM detection pin
+---
 
-## Current test project
+## 3. Power Distribution Architecture
 
-- Board configured in this repository: `esp32-s3-devkitc-1`
-- Framework: Arduino
-- Serial Monitor: 115200 baud
-- Main source: `src/main.cpp`
+```text
+ [3.7V Li-ion Battery] ──► [Power Bank Boost Module] ──► +5.0V Rail (High Current)
+                                                             │
+                  ┌──────────────────────────────────────────┴──────────────────────────┐
+                  ▼                                                                     ▼
+        [MAX98357A Audio Amp]                                                 [ESP32-S3 DevKit 5V Pin]
+        (Powered by 5V for 3.2W Loud Audio)                                             │
+                                                                                (Onboard 3.3V LDO)
+                                                                                       │
+                                                                                       ▼
+                                                                              +3.3V Regulated Rail
+                                                                                       │
+                                  ┌───────────────────────┬────────────────────────────┴─────────────┐
+                                  ▼                       ▼                                          ▼
+                          [ESP32-S3 Chip]        [RA-02 LoRa Module]                        [INMP441 I2S Mic]
+                                                 (Strictly 3.3V!)                           (Strictly 3.3V!)
+```
+
+---
+
+## 4. Circuit Wiring Schematics
+
+### A. Battery Voltage Measurement Circuit (GPIO 4)
+
+Because a fully charged Li-ion battery reaches **4.20V** and the ESP32-S3 ADC maximum input voltage is approximately **3.1V**, a precision **100 kΩ / 100 kΩ voltage divider** cuts the voltage in half to a safe maximum of **2.10V**.
+
+A **100 nF ceramic capacitor** in parallel with the bottom resistor absorbs high-frequency noise and stabilizes ADC readings.
+
+```text
+  Li-ion Battery (+) [3.0V – 4.2V]
+             │
+             ├───[ 100 kΩ Resistor (R1) ]
+             │
+             ├───► Connect to ESP32-S3 GPIO 4 (ADC1_CH3)
+             │
+             ├───[ 100 kΩ Resistor (R2) ]───┐
+             │                              │
+             ├───[ 100 nF Ceramic Cap ]─────┤
+             │   (Noise Filter)             │
+             ▼                              ▼
+        System GND                     System GND
+```
+
+$$\text{Voltage at GPIO 4} = V_{\text{BAT}} \times \frac{R_2}{R_1 + R_2} = \frac{V_{\text{BAT}}}{2}$$
+
+* **Battery at $4.20\text{ V}$ (Full):** GPIO 4 reads $2.10\text{ V}$
+* **Battery at $3.70\text{ V}$ (Nominal):** GPIO 4 reads $1.85\text{ V}$
+* **Battery at $3.20\text{ V}$ (Empty):** GPIO 4 reads $1.60\text{ V}$
+
+---
+
+### B. BC547 Backlight Control Circuit (GPIO 7)
+
+```text
+       ESP32-S3 3.3V Rail
+               │
+               ├───► BC547 Collector (Pin 1, Left)
+               │
+  ESP32-S3     │      ┌────────┐
+   GPIO 7 ────[1 kΩ]─►│  Base  │  BC547 NPN (Flat face towards you)
+  (PWM Pin)  Resistor │ (Pin 2)│
+                      └────────┘
+                          │
+                      BC547 Emitter (Pin 3, Right)
+                          │
+                          └───► Display Pin 8 (LED / BL)
+
+  ESP32-S3 GND ───────────────► Display Pin 2 (GND)
+  ESP32-S3 3.3V ──────────────► Display Pin 1 (VCC) [J1 bridged]
+```
+
+* **Full Brightness:** `setBacklight(255);`
+* **50% Brightness:** `setBacklight(128);`
+* **Deep Sleep / Off:** `displaySleep();` (Backlight 0mA + ILI9341 internal 10µA sleep mode)
+
+---
+
+### C. Power Bank Noise-Canceling & Decoupling Capacitors
+
+To prevent speaker hiss, audio buzz, and LoRa transmission reset loops, install the following capacitors:
+
+```text
+  [Power Bank 5V Boost Output] ──┬──────────────────┬──────────────────► MAX98357A (VIN)
+                                 │                  │                        │
+                             [1000 µF]           [100 nF]                 [470 µF] + [100 nF]
+                            Electrolytic         Ceramic                 Electrolytic Ceramic
+                                 │                  │                        │
+  System GND ────────────────────┴──────────────────┴──────────────────► MAX98357A (GND)
 
 
-ocket Node – Complete component wiring table
-S.No.	Component	Component pin / signal	ESP32-S3 GPIO
-1	ESP32-S3 N16R8	TFT SCK	GPIO 12
-2	ILI9341 TFT	MOSI	GPIO 11
-3	ILI9341 TFT	MISO	GPIO 13
-4	ILI9341 TFT	CS	GPIO 10
-5	ILI9341 TFT	DC	GPIO 9
-6	ILI9341 TFT	RESET	GPIO 8
-7	microSD module	SCK	GPIO 18
-8	microSD module	MOSI	GPIO 17
-9	microSD module	MISO	GPIO 16
-10	microSD module	CS	GPIO 6
-11	RA-02 LoRa SX1278	SCK	GPIO 18
-12	RA-02 LoRa SX1278	MOSI	GPIO 17
-13	RA-02 LoRa SX1278	MISO	GPIO 16
-14	RA-02 LoRa SX1278	NSS / CS	GPIO 15
-15	RA-02 LoRa SX1278	RESET	GPIO 14
-16	RA-02 LoRa SX1278	DIO0	GPIO 21
-17	PCF8575	SDA	GPIO 1
-18	PCF8575	SCL	GPIO 2
-19	RDA5807M FM	SDA	GPIO 1
-20	RDA5807M FM	SCL	GPIO 2
-21	NEO-6M GPS	TX	GPIO 39
-22	NEO-6M GPS	RX	GPIO 40
-23	MAX98357A	BCLK	GPIO 42
-24	MAX98357A	LRC / WS	GPIO 41
-25	MAX98357A	DIN	GPIO 47
-26	Battery voltage divider	ADC output	GPIO 4
+  [ESP32-S3 3.3V Output Rail] ──┬──────────────────┬──────────────────► RA-02 LoRa (3.3V)
+                                │                  │                        │
+                             [100 µF]           [100 nF]                 [100 µF] + [100 nF]
+                            Electrolytic         Ceramic                 Electrolytic Ceramic
+                                │                  │                        │
+  System GND ───────────────────┴──────────────────┴──────────────────► RA-02 LoRa (GND)
 
-Additional component connections
-Component	Pin	Connection
-PCF8575	VCC	3.3V (verify module compatibility)
-PCF8575	GND	GND
-RDA5807M	VCC	According to module specification
-RDA5807M	GND	GND
-NEO-6M	VCC	According to module specification
-NEO-6M	GND	GND
-MAX98357A	VIN	According to amplifier board specification
-MAX98357A	GND	GND
-MAX98357A	SPK+ / SPK−	Speaker terminals
-RA-02	VCC	Stable 3.3V supply
-RA-02	GND	GND
-ILI9341	VCC	According to module specification
-ILI9341	GND	GND
-microSD	VCC	According to module specification
-microSD	GND	GND
 
-Shared connections
-Bus	Shared components	ESP32-S3 connections
-SPI 1	ILI9341 only	GPIO 11, 12, 13
-SPI 2	RA-02 + microSD	GPIO 16, 17, 18
-I²C	PCF8575 + RDA5807M	GPIO 1, 2
-UART	NEO-6M GPS	GPIO 39, 40
-I²S	MAX98357A	GPIO 41, 42, 47
-ADC	Battery voltage divider	GPIO 4
+  [ESP32-S3 3.3V Output Rail] ─────────────────────┬──────────────────► INMP441 Mic (VDD)
+                                                   │
+                                           [10 µF] + [100 nF]
+                                          Electrolytic Ceramic
+                                                   │
+  System GND ──────────────────────────────────────┴──────────────────► INMP441 Mic (GND)
+```
 
-Important notes:
-- GPIO numbers are proposed assignments, not physical header positions.
-- LoRa and SD share SPI signals but have separate CS pins.
-- TFT touch functionality is excluded.
-- RDA5807M analog audio cannot connect directly to the MAX98357A digital I²S input.
-- GPS TX connects to ESP32 RX, and GPS RX connects to ESP32 TX.
-- All modules must have compatible voltage levels and a common ground.
+---
+
+## 5. Decoupling & Capacitor Design Rules
+
+1. **$1000\ \mu\text{F} / 16\text{ V}$ Low-ESR Electrolytic:** Solder across Power Bank $5\text{ V}$ output and GND (buffers the switching boost converter against heavy load transients).
+2. **$470\ \mu\text{F} / 16\text{ V}$ Electrolytic + $100\text{ nF}$ Ceramic:** Directly across MAX98357A `VIN` and `GND` pins (supplies Class-D audio instantaneous switching pulses and eliminates speaker buzz/whine).
+3. **$100\ \mu\text{F} / 16\text{ V}$ Electrolytic + $100\text{ nF}$ Ceramic:** Directly across RA-02 `3.3V` and `GND` pins (absorbs $120\text{ mA}$ LoRa RF transmit current spikes and prevents ESP32 brownout loops).
+4. **$10\ \mu\text{F}$ Electrolytic + $100\text{ nF}$ Ceramic:** Across INMP441 `VDD` and `GND` (cleans the analog MEMS preamp supply to guarantee crisp, noise-free microphone audio).
+5. **$100\text{ nF}$ (`104`) Ceramic Capacitors:** Solder within 1 to 2 cm of the power pins on the Display, Keypad, LoRa, Audio Amp, GPS, and Battery ADC divider (shunts high-frequency digital switching noise to GND).
+6. **Do NOT place $100\ \mu\text{F}$ on every component:** Bulk electrolytics on low-power chips draw high inrush currents at power-on that trip the ESP32 internal brownout detector. Only use the values specified above.

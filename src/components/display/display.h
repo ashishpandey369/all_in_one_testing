@@ -1,10 +1,43 @@
 #ifndef DISPLAY_H
 #define DISPLAY_H
 
-// Initialize the ILI9341 TFT display.
-void displayInit();
+#include <stdint.h>
 
-// Clear the display and show "HI" in the center.
+// ==============================================================================
+// DRIVER SELECTION FOR KMR-TM28028-SPI (240x320)
+// ------------------------------------------------------------------------------
+// Model: KMR-TM28028-SPI is an ILI9341-based display!
+// ==============================================================================
+#define USE_ILI9341
+// #define USE_ST7789
+
+// Core display functions
+void displayInit();
+void displayFill(uint16_t color);
+void displayPrintDiagnostics();
+bool displaySelfCheck(uint8_t *rdMode = nullptr, uint8_t *rdPixFmt = nullptr, uint8_t *rdSelfDiag = nullptr);
 void displayShowHi();
+
+// Backlight & Sleep Control via BC547 Transistor on GPIO 7
+void backlightInit();
+void setBacklight(uint8_t brightness);
+void displaySetBrightnessPct(uint8_t pct);
+uint8_t displayGetBrightnessPct();
+void displaySleep();
+void displayWake();
+
+// Complete interactive test routine for BC547 brightness & sleep
+void runBrightnessTransistorTest();
+
+// Non-blocking brightness cycle (100% -> 70% -> 50% -> 25% -> 10%)
+// Pauses automatically while the display is in sleep mode.
+void updateBrightnessTest(bool isAsleep);
+
+// Render offline ESP-SR voice recognition status and detected English words
+// alertLevel: 0 = normal listening, 1 = pending confirmation (yellow/orange), 2 = confirmed SOS (red)
+void displayShowVoiceText(const char *detectedText, const char *statusText, uint8_t alertLevel = 0);
+
+// Update LoRa / Brightness / Wi-Fi RX status banner on screen
+void displayShowLoraStatus(const char *loraInfo, const char *wifiInfo, uint8_t brightnessPct);
 
 #endif // DISPLAY_H
