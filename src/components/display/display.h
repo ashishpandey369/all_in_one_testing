@@ -33,6 +33,18 @@ void runBrightnessTransistorTest();
 // Pauses automatically while the display is in sleep mode.
 void updateBrightnessTest(bool isAsleep);
 
+// Status item for the 2-column component dashboard
+struct ComponentStatusItem {
+    const char *name;
+    bool ok;
+    char status[14];
+};
+
+// Draw/refresh the 2-column green/red component status dashboard
+void displayShowComponentGrid(const char *selfId, uint8_t brightnessPct,
+                              const ComponentStatusItem *items, int count,
+                              bool forceRedraw = false);
+
 // Render offline ESP-SR voice recognition status and detected English words
 // alertLevel: 0 = normal listening, 1 = pending confirmation (yellow/orange), 2 = confirmed SOS (red)
 void displayShowVoiceText(const char *detectedText, const char *statusText, uint8_t alertLevel = 0);

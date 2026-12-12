@@ -53,7 +53,8 @@ constexpr int PIN_SD_CS = 6;    // SD Card Chip Select (Dedicated)
 constexpr int PIN_LORA_SCK = 18;  // LoRa SPI Clock (Shared with SD)
 constexpr int PIN_LORA_MOSI = 17; // LoRa SPI MOSI  (Shared with SD)
 constexpr int PIN_LORA_MISO = 16; // LoRa SPI MISO  (Shared with SD)
-constexpr int PIN_LORA_CS = 15;    // LoRa Chip Select (NSS, Dedicated)
+constexpr int PIN_LORA_CS = 15;    
+// LoRa Chip Select (NSS, Dedicated)
 constexpr int PIN_LORA_RST = 14;  // LoRa Hardware Reset
  
 // LoRa Interrupt Suite (for RadioLib / LoRaWAN / CAD):

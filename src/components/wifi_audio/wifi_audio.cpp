@@ -17,18 +17,22 @@ namespace {
     char ipStr[24] = "0.0.0.0";
     volatile uint8_t connectedClients = 0;
 
-    // 16 kHz mono ring buffer for LORA-RECEIVED audio only
-    constexpr size_t RING_SIZE = 16384;
-    int16_t ringBuf[RING_SIZE];
+    // 16 kHz mono ring buffer for LORA-RECEIVED audio only (65536 samples = ~4.1s in PSRAM)
+    constexpr size_t RING_CAP_PSRAM = 65536;
+    int16_t *ringBuf = nullptr;
+    size_t ringCap = 0;
     volatile size_t ringHead = 0;
     volatile size_t ringTail = 0;
+    volatile uint32_t lastPushMs = 0;
     portMUX_TYPE ringMux = portMUX_INITIALIZER_UNLOCKED;
 
-    // Text/Status queues -> Core 0 WebSocket broadcast
+    // Text/Status/Control state -> Core 0 WebSocket broadcast
     char pendingRxText[240] = {0};
     volatile bool hasPendingRxText = false;
     char latestStatusLine[160] = "STATUS:NODE-????|0|None";
     volatile bool hasPendingStatus = false;
+    volatile bool needPrimeBeforeAudio = false;
+    volatile bool needPlayAfterFlush = false;
     portMUX_TYPE textMux = portMUX_INITIALIZER_UNLOCKED;
 
     constexpr size_t CHUNK_SAMPLES = 512;
@@ -63,15 +67,16 @@ namespace {
     <p class="sub">Listening ONLY to packets &amp; voice received over 433 MHz LoRa</p>
     <div id="peerBadge" class="pill">Self: -- | Online Devices: 0</div>
     <button id="btn" onclick="toggle()">Connect &amp; Listen to LoRa RX</button>
+    <button id="toneBtn" style="margin-top:8px;background:#334155;color:#e2e8f0;padding:10px;font-size:14px" onclick="testTone()">Test Phone Speaker</button>
     <div class="bar-bg"><div id="bar"></div></div>
     <div id="status">Disconnected</div>
     <div id="log"><div class="line">Waiting for LoRa RX packets...</div></div>
   </div>
   <script>
-    let ws=null, ctx=null, node=null, running=false;
-    const IN_CAP=32768;
+    let ws=null, ctx=null, node=null, running=false, playArmed=false;
+    const IN_CAP=98304;
     const ring=new Float32Array(IN_CAP);
-    let rHead=0, rTail=0, phase=0, lastS=0;
+    let rHead=0, rTail=0, phase=0, lastS=0, rxFrames=0, emptyTicks=0;
 
     function avail(){ return (rHead>=rTail)?(rHead-rTail):(IN_CAP-rTail+rHead); }
     function addLog(txt){
@@ -90,20 +95,48 @@ namespace {
       b.textContent='Self: '+selfId+' | Online Devices: '+cnt+(cnt>0?' ('+peers+')':'');
       b.className=cnt>0?'pill online':'pill';
     }
+    function ensureCtx(){
+      if(!ctx){ ctx=new (window.AudioContext||window.webkitAudioContext)(); }
+      if(ctx.state==='suspended'){ ctx.resume(); }
+    }
+    function testTone(){
+      ensureCtx();
+      const osc=ctx.createOscillator();
+      const g=ctx.createGain();
+      osc.frequency.value=880;
+      g.gain.value=0.18;
+      osc.connect(g); g.connect(ctx.destination);
+      osc.start(); osc.stop(ctx.currentTime+0.25);
+      addLog('Local 880Hz phone speaker test played');
+    }
 
     function toggle(){
       if(running){ stop(); return; }
-      running=true; rHead=0; rTail=0; phase=0; lastS=0;
+      running=true; playArmed=false; rHead=0; rTail=0; phase=0; lastS=0; rxFrames=0; emptyTicks=0;
       const btn=document.getElementById('btn');
       btn.textContent='Disconnect'; btn.className='stop';
-      ctx=new (window.AudioContext||window.webkitAudioContext)();
-      ctx.resume();
+      ensureCtx();
 
       const ratio=16000/ctx.sampleRate;
       node=ctx.createScriptProcessor(2048, 1, 1);
       node.onaudioprocess=(e)=>{
         const out=e.outputBuffer.getChannelData(0);
-        if(avail()<64){ out.fill(0); return; }
+        if(!playArmed){
+          if(avail()>=24000){ playArmed=true; emptyTicks=0; }
+          else { out.fill(0); return; }
+        }
+        if(avail()<64){
+          out.fill(0);
+          emptyTicks++;
+          // Tolerate ~250ms of Wi-Fi jitter before dis-arming playback
+          if(emptyTicks>6){
+            playArmed=false;
+            document.getElementById('bar').style.width='0%';
+            if(ws && ws.readyState===1) document.getElementById('status').textContent='Connected — Listening for LoRa RX (frames:'+rxFrames+')';
+          }
+          return;
+        }
+        emptyTicks=0;
         for(let i=0;i<out.length;i++){
           phase+=ratio;
           while(phase>=1.0 && avail()>1){
@@ -124,10 +157,13 @@ namespace {
       ws.onmessage=(ev)=>{
         if(typeof ev.data === 'string'){
           if(ev.data.startsWith('STATUS:')){ updateBadge(ev.data); return; }
+          if(ev.data==='CTRL:PRIME'){ playArmed=false; rHead=0; rTail=0; phase=0; lastS=0; emptyTicks=0; document.getElementById('status').textContent='Buffering LoRa Voice...'; return; }
+          if(ev.data==='CTRL:PLAY'){ if(avail()>0){ playArmed=true; emptyTicks=0; document.getElementById('status').textContent='Playing LoRa Voice ('+Math.round(avail()/16)+'ms)'; } return; }
           addLog(ev.data);
           return;
         }
         const pcm=new Int16Array(ev.data);
+        rxFrames++;
         let peak=0;
         for(let i=0;i<pcm.length;i++){
           const s=pcm[i]/32768.0;
@@ -138,12 +174,14 @@ namespace {
           const a=s<0?-s:s;
           if(a>peak) peak=a;
         }
-        while(avail()>12000) rTail=(rTail+1)%IN_CAP;
         document.getElementById('bar').style.width=Math.min(100, Math.round(peak*140))+'%';
+        if(!playArmed){
+          document.getElementById('status').textContent='Buffering LoRa Voice ('+Math.round(avail()/16)+'ms | f='+rxFrames+')';
+        }
       };
     }
     function stop(){
-      running=false;
+      running=false; playArmed=false;
       const btn=document.getElementById('btn');
       btn.textContent='Connect & Listen to LoRa RX'; btn.className='';
       if(ws){ ws.close(); ws=null; }
@@ -162,7 +200,7 @@ namespace {
         switch (type) {
             case WStype_CONNECTED:
                 connectedClients++;
-                hasPendingStatus = true; // Send current Online count immediately to new client
+                hasPendingStatus = true;
                 Serial.printf("[WIFI RX] Listener #%u connected (%u total)\n", num, connectedClients);
                 break;
             case WStype_DISCONNECTED:
@@ -180,7 +218,7 @@ namespace {
             httpServer.handleClient();
             wsServer.loop();
 
-            if (connectedClients > 0) {
+            if (connectedClients > 0 && ringBuf != nullptr) {
                 if (hasPendingStatus) {
                     char stCopy[160];
                     portENTER_CRITICAL(&textMux);
@@ -199,31 +237,62 @@ namespace {
                     wsServer.broadcastTXT(msgCopy);
                 }
 
-                for (int pass = 0; pass < 4; pass++) {
-                    size_t available = 0;
+                // 1. ALWAYS send CTRL:PRIME BEFORE draining any binary PCM frames!
+                if (needPrimeBeforeAudio) {
+                    portENTER_CRITICAL(&textMux);
+                    needPrimeBeforeAudio = false;
+                    portEXIT_CRITICAL(&textMux);
+                    wsServer.broadcastTXT("CTRL:PRIME");
+                }
+
+                // 2. Stream up to 2 chunks per tick so SoftAP TCP never overflows; flush <512 tail after 35ms
+                for (int pass = 0; pass < 2; pass++) {
+                    size_t sendCount = 0;
                     portENTER_CRITICAL(&ringMux);
-                    available = (ringHead >= ringTail) ? (ringHead - ringTail) : (RING_SIZE - ringTail + ringHead);
-                    if (available >= CHUNK_SAMPLES) {
-                        for (size_t i = 0; i < CHUNK_SAMPLES; i++) {
+                    size_t available = (ringHead >= ringTail) ? (ringHead - ringTail) : (ringCap - ringTail + ringHead);
+                    bool flushTail = (available > 0 && available < CHUNK_SAMPLES && (millis() - lastPushMs >= 35));
+                    if (available >= CHUNK_SAMPLES || flushTail) {
+                        sendCount = (available > CHUNK_SAMPLES) ? CHUNK_SAMPLES : available;
+                        for (size_t i = 0; i < sendCount; i++) {
                             txChunk[i] = ringBuf[ringTail];
-                            ringTail = (ringTail + 1) % RING_SIZE;
+                            ringTail = (ringTail + 1) % ringCap;
                         }
                     }
                     portEXIT_CRITICAL(&ringMux);
 
-                    if (available < CHUNK_SAMPLES) {
+                    if (sendCount == 0) {
                         break;
                     }
-                    wsServer.broadcastBIN((uint8_t *)txChunk, CHUNK_SAMPLES * sizeof(int16_t));
+                    wsServer.broadcastBIN((uint8_t *)txChunk, sendCount * sizeof(int16_t));
+                    wsServer.loop();
+                }
+
+                // 3. Send CTRL:PLAY ONLY after all queued audio samples have been flushed to the browser!
+                if (needPlayAfterFlush) {
+                    portENTER_CRITICAL(&ringMux);
+                    size_t rem = (ringHead >= ringTail) ? (ringHead - ringTail) : (ringCap - ringTail + ringHead);
+                    portEXIT_CRITICAL(&ringMux);
+                    if (rem == 0) {
+                        portENTER_CRITICAL(&textMux);
+                        needPlayAfterFlush = false;
+                        portEXIT_CRITICAL(&textMux);
+                        wsServer.broadcastTXT("CTRL:PLAY");
+                    }
                 }
             }
-            vTaskDelay(pdMS_TO_TICKS(15));
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
     }
 }
 
 const char *wifiAudioInit()
 {
+    if (!ringBuf) {
+        size_t cap = psramFound() ? RING_CAP_PSRAM : 16384;
+        ringBuf = (int16_t *)(psramFound() ? ps_malloc(cap * sizeof(int16_t)) : malloc(cap * sizeof(int16_t)));
+        if (ringBuf) ringCap = cap;
+    }
+
     bool connectedSta = false;
 
     if (WIFI_SSID && WIFI_SSID[0] != '\0') {
@@ -266,19 +335,20 @@ const char *wifiAudioInit()
 
 void wifiAudioPushSamples(const int16_t *monoSamples, size_t sampleCount)
 {
-    if (connectedClients == 0 || !monoSamples || sampleCount == 0) {
+    if (connectedClients == 0 || !ringBuf || !monoSamples || sampleCount == 0) {
         return;
     }
 
     portENTER_CRITICAL(&ringMux);
     for (size_t i = 0; i < sampleCount; i++) {
-        size_t nextHead = (ringHead + 1) % RING_SIZE;
+        size_t nextHead = (ringHead + 1) % ringCap;
         if (nextHead == ringTail) {
-            ringTail = (ringTail + 1) % RING_SIZE;
+            ringTail = (ringTail + 1) % ringCap;
         }
         ringBuf[ringHead] = monoSamples[i];
         ringHead = nextHead;
     }
+    lastPushMs = millis();
     portEXIT_CRITICAL(&ringMux);
 }
 
@@ -303,6 +373,38 @@ void wifiLoraPushStatus(const char *selfId, int onlineCount, const char *peerLis
              (peerList && peerList[0]) ? peerList : "None");
     hasPendingStatus = true;
     portEXIT_CRITICAL(&textMux);
+}
+
+void wifiLoraResetRxStream()
+{
+    portENTER_CRITICAL(&ringMux);
+    ringHead = 0;
+    ringTail = 0;
+    portEXIT_CRITICAL(&ringMux);
+
+    if (connectedClients == 0) {
+        return;
+    }
+    portENTER_CRITICAL(&textMux);
+    needPrimeBeforeAudio = true;
+    needPlayAfterFlush = false;
+    portEXIT_CRITICAL(&textMux);
+}
+
+void wifiLoraPushControl(const char *ctrl)
+{
+    if (!ctrl || connectedClients == 0) {
+        return;
+    }
+    if (strcmp(ctrl, "CTRL:PRIME") == 0) {
+        wifiLoraResetRxStream();
+        return;
+    }
+    if (strcmp(ctrl, "CTRL:PLAY") == 0) {
+        portENTER_CRITICAL(&textMux);
+        needPlayAfterFlush = true;
+        portEXIT_CRITICAL(&textMux);
+    }
 }
 
 void wifiAudioUpdate()

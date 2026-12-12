@@ -22,7 +22,7 @@ namespace {
     uint16_t myShortId = 0;
     char myNodeId[16] = "NODE-0000";
 
-    // Online peer tracking (auto-detects other LoRa Pocket Nodes without hardcoded IDs)
+    // Online peer tracking
     constexpr int MAX_PEERS = 8;
     constexpr uint32_t PEER_TIMEOUT_MS = 16000;
     struct LoRaPeer {
@@ -35,17 +35,27 @@ namespace {
     LoRaPeer peers[MAX_PEERS] = {};
     int onlinePeerCount = 0;
     uint32_t nextHeartbeatMs = 0;
+    uint32_t lastIrqPollMs = 0;
+    uint32_t hbTxCount = 0;
+    uint32_t hbRxCount = 0;
+    uint32_t crcErrCount = 0;
+    bool warnedDio0Missing = false;
+    bool warnedDio0TxMissing = false;
+    bool lastTxOk = true;
 
-    // PTT tracking (short tap = send PING text; hold >= 250ms = record & send voice over LoRa)
+    // PTT tracking
     bool lastPttPressed = false;
     uint32_t pttPressStartMs = 0;
     uint8_t nextVoiceMsgId = 1;
 
-    // IMA-ADPCM Decoder state for incoming LoRa voice packets
+    // IMA-ADPCM RX jitter buffer state for smooth MAX98357A speaker playback
     uint16_t rxVoiceSender = 0;
     uint8_t rxVoiceMsgId = 0;
-    int32_t rxAdpcmPred = 0;
-    int rxAdpcmStepIdx = 0;
+    uint8_t rxVoiceTotalChunks = 0;
+    uint8_t rxVoiceChunksGot = 0;
+    bool rxVoicePlaybackStarted = false;
+    uint32_t rxLastVoiceChunkMs = 0;
+    int32_t rxLastSample16 = 0;
 
     const int8_t IMA_INDEX_TABLE[16] = {
         -1, -1, -1, -1, 2, 4, 6, 8,
@@ -60,25 +70,53 @@ namespace {
         12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
     };
 
-    inline int16_t imaDecodeNibble(uint8_t nibble)
+    inline uint8_t imaEncodeSample(int16_t sample, int32_t &pred, int &stepIdx)
+    {
+        int32_t diff = (int32_t)sample - pred;
+        uint8_t nibble = 0;
+        if (diff < 0) {
+            nibble = 8;
+            diff = -diff;
+        }
+        int32_t step = IMA_STEP_TABLE[stepIdx];
+        int32_t delta = step >> 3;
+        if (diff >= step) { nibble |= 4; diff -= step; delta += step; }
+        step >>= 1;
+        if (diff >= step) { nibble |= 2; diff -= step; delta += step; }
+        step >>= 1;
+        if (diff >= step) { nibble |= 1; delta += step; }
+
+        if (nibble & 8) pred -= delta;
+        else            pred += delta;
+
+        if (pred > 32767) pred = 32767;
+        else if (pred < -32768) pred = -32768;
+
+        stepIdx += IMA_INDEX_TABLE[nibble];
+        if (stepIdx < 0) stepIdx = 0;
+        else if (stepIdx > 88) stepIdx = 88;
+        return nibble & 0x0F;
+    }
+
+    inline int16_t imaDecodeNibble(uint8_t nibble, int32_t &pred, int &stepIdx)
     {
         nibble &= 0x0F;
-        int32_t step = IMA_STEP_TABLE[rxAdpcmStepIdx];
+        int32_t step = IMA_STEP_TABLE[stepIdx];
         int32_t delta = step >> 3;
         if (nibble & 4) delta += step;
         if (nibble & 2) delta += (step >> 1);
         if (nibble & 1) delta += (step >> 2);
 
-        if (nibble & 8) rxAdpcmPred -= delta;
-        else            rxAdpcmPred += delta;
+        if (nibble & 8) pred -= delta;
+        else            pred += delta;
 
-        if (rxAdpcmPred > 32767) rxAdpcmPred = 32767;
-        else if (rxAdpcmPred < -32768) rxAdpcmPred = -32768;
+        if (pred > 32767) pred = 32767;
+        else if (pred < -32768) pred = -32768;
 
-        rxAdpcmStepIdx += IMA_INDEX_TABLE[nibble];
-        if (rxAdpcmStepIdx < 0) rxAdpcmStepIdx = 0;
-        else if (rxAdpcmStepIdx > 88) rxAdpcmStepIdx = 88;
-        return (int16_t)rxAdpcmPred;
+        stepIdx += IMA_INDEX_TABLE[nibble];
+        if (stepIdx < 0) stepIdx = 0;
+        else if (stepIdx > 88) stepIdx = 88;
+        return (int16_t)pred;
     }
 
     void initSelfIdentity()
@@ -193,16 +231,69 @@ namespace {
         rxPacketFlag = true;
     }
 
+    int loraTransmitSafe(const uint8_t *data, size_t len)
+    {
+        int state = radio.startTransmit(const_cast<uint8_t *>(data), len);
+        if (state != RADIOLIB_ERR_NONE) {
+            lastTxOk = false;
+            return state;
+        }
+
+        uint32_t toaMs = (uint32_t)(radio.getTimeOnAir(len) / 1000UL);
+        uint32_t timeoutMs = 80 + toaMs * 3;
+        if (timeoutMs < 200) timeoutMs = 200;
+
+        uint32_t startMs = millis();
+        uint32_t lastSpiPollMs = startMs;
+        while ((millis() - startMs) < timeoutMs) {
+            if (digitalRead(PIN_LORA_DIO0) == HIGH) {
+                radio.finishTransmit();
+                lastTxOk = true;
+                return RADIOLIB_ERR_NONE;
+            }
+            if ((millis() - startMs) >= toaMs && (millis() - lastSpiPollMs >= 10)) {
+                lastSpiPollMs = millis();
+                if (radio.getIRQFlags() & 0x08) { // RADIOLIB_SX127X_FLAG_TX_DONE
+                    if (!warnedDio0TxMissing) {
+                        warnedDio0TxMissing = true;
+                        Serial.println("[LORA WARN] TX done via SPI poll (DIO0 GPIO 21 stayed LOW - check DIO0 wire!)");
+                    }
+                    radio.finishTransmit();
+                    lastTxOk = true;
+                    return RADIOLIB_ERR_NONE;
+                }
+            }
+            delay(1);
+        }
+
+        radio.finishTransmit();
+        lastTxOk = false;
+        return RADIOLIB_ERR_TX_TIMEOUT;
+    }
+
+    void handleIncomingPacket();
+
     void sendHeartbeatBeacon()
     {
         if (!radioReady || voiceIsRecordingForLora()) return;
+
+        if (rxPacketFlag || (radio.getIRQFlags() & 0x40)) {
+            rxPacketFlag = false;
+            handleIncomingPacket();
+        }
+
         uint8_t hb[4] = {
             0xA5, 0x5B,
             (uint8_t)((myShortId >> 8) & 0xFF),
             (uint8_t)(myShortId & 0xFF)
         };
         radio.clearPacketReceivedAction();
-        radio.transmit(hb, sizeof(hb));
+        int state = loraTransmitSafe(hb, sizeof(hb));
+        if (state == RADIOLIB_ERR_NONE) {
+            hbTxCount++;
+        } else {
+            Serial.printf("[LORA WARN] Heartbeat TX failed (err=%d) -> Check RA-02 3.3V power & SPI3/RST wires!\n", state);
+        }
         rxPacketFlag = false;
         radio.setPacketReceivedAction(onLoraDio0);
         radio.startReceive();
@@ -241,52 +332,81 @@ namespace {
         // 1. Heartbeat packet: [0xA5, 0x5B, idHi, idLo]
         if (pktLen == 4 && rxBuf[0] == 0xA5 && rxBuf[1] == 0x5B) {
             uint16_t senderId = ((uint16_t)rxBuf[2] << 8) | rxBuf[3];
-            markPeerSeen(senderId, rssi, snr);
+            if (senderId != myShortId) {
+                hbRxCount++;
+                markPeerSeen(senderId, rssi, snr);
+            }
             return;
         }
 
-        // 2. Voice-over-LoRa packet: [0xA5, 0x5A, idHi, idLo, msgId, seqIdx, totalChunks, adpcm...]
-        if (pktLen >= 8 && rxBuf[0] == 0xA5 && rxBuf[1] == 0x5A) {
+        // 2. Walkie-Talkie Voice packet:
+        //    [0xA5, 0x5A, idHi, idLo, msgId, seqIdx, totalChunks, predLo, predHi, stepIdx, ...ADPCM]
+        if (pktLen >= 11 && rxBuf[0] == 0xA5 && rxBuf[1] == 0x5A) {
             uint16_t senderId   = ((uint16_t)rxBuf[2] << 8) | rxBuf[3];
             uint8_t msgId       = rxBuf[4];
             uint8_t seqIdx      = rxBuf[5];
             uint8_t totalChunks = rxBuf[6];
-            size_t payloadLen   = pktLen - 7;
+            int32_t pred        = (int16_t)(((uint16_t)rxBuf[8] << 8) | rxBuf[7]);
+            int stepIdx         = (int)rxBuf[9];
+            if (stepIdx > 88) stepIdx = 88;
+            size_t payloadLen   = pktLen - 10;
 
             if (senderId == myShortId) return;
             markPeerSeen(senderId, rssi, snr);
 
-            if (seqIdx == 0 || msgId != rxVoiceMsgId || senderId != rxVoiceSender) {
+            if (msgId != rxVoiceMsgId || senderId != rxVoiceSender ||
+                (rxVoicePlaybackStarted && (millis() - rxLastVoiceChunkMs > 2500))) {
                 rxVoiceSender = senderId;
                 rxVoiceMsgId = msgId;
-                rxAdpcmPred = 0;
-                rxAdpcmStepIdx = 0;
+                rxVoiceTotalChunks = totalChunks;
+                rxVoiceChunksGot = 0;
+                rxVoicePlaybackStarted = false;
+                rxLastSample16 = pred;
+
                 char note[72];
-                snprintf(note, sizeof(note), "Voice from NODE-%04X (burst #%u, %u pkts)",
-                         senderId, msgId, totalChunks);
+                snprintf(note, sizeof(note), "Walkie-Talkie RX from NODE-%04X (%u pkts)", senderId, totalChunks);
+                wifiLoraResetRxStream();
                 wifiLoraPushRxText(note, rssi, snr);
+                displayShowVoiceText("Voice RX...", note, 0);
+                displayShowLoraStatus(myNodeId, onlinePeerCount, "Buffering RX", displayGetBrightnessPct());
             }
 
+            // Decode 4-bit IMA-ADPCM (8 kHz) -> 16 kHz PCM (2x linear interpolation)
             int16_t pcm16k[760];
             size_t outSamples = 0;
-            int16_t prev = (int16_t)rxAdpcmPred;
+            int32_t prev = rxLastSample16;
 
             for (size_t i = 0; i < payloadLen && outSamples + 4 <= 760; i++) {
-                uint8_t byteVal = rxBuf[7 + i];
-                int16_t s0 = imaDecodeNibble(byteVal & 0x0F);
-                pcm16k[outSamples++] = (int16_t)(((int32_t)prev + s0) / 2);
+                uint8_t byteVal = rxBuf[10 + i];
+                int16_t s0 = imaDecodeNibble(byteVal & 0x0F, pred, stepIdx);
+                pcm16k[outSamples++] = (int16_t)((prev + s0) / 2);
                 pcm16k[outSamples++] = s0;
 
-                int16_t s1 = imaDecodeNibble((byteVal >> 4) & 0x0F);
+                int16_t s1 = imaDecodeNibble((byteVal >> 4) & 0x0F, pred, stepIdx);
                 pcm16k[outSamples++] = (int16_t)(((int32_t)s0 + s1) / 2);
                 pcm16k[outSamples++] = s1;
                 prev = s1;
             }
+            rxLastSample16 = prev;
+
+            // Output to BOTH MAX98357A speaker DAC AND Wi-Fi LoRa-RX listener!
+            voicePushSpeakerSamples(pcm16k, outSamples);
             wifiAudioPushSamples(pcm16k, outSamples);
+
+            rxVoiceChunksGot++;
+            rxLastVoiceChunkMs = millis();
+
+            // Jitter-buffer ~75% of burst (or final chunk) before starting playback on MAX98357A & mobile Wi-Fi
+            if (!rxVoicePlaybackStarted &&
+                (rxVoiceChunksGot >= (totalChunks * 3 + 3) / 4 || (seqIdx + 1) >= totalChunks)) {
+                rxVoicePlaybackStarted = true;
+                voiceStartSpeakerPlayback();
+                wifiLoraPushControl("CTRL:PLAY");
+                displayShowLoraStatus(myNodeId, onlinePeerCount, "Playing RX", displayGetBrightnessPct());
+            }
 
             Serial.printf("[LORA RX AUDIO] From NODE-%04X msg=%u chunk=%u/%u (%uB) | RSSI: %.1f dBm | SNR: %.1f dB\n",
                           senderId, msgId, seqIdx + 1, totalChunks, (unsigned)payloadLen, rssi, snr);
-            displayShowLoraStatus(myNodeId, onlinePeerCount, "RX Voice", displayGetBrightnessPct());
             return;
         }
 
@@ -320,8 +440,9 @@ bool loraInit()
 
     digitalWrite(PIN_SD_CS, HIGH);
 
-    Serial.printf("[LORA] Self ID: %s | Initializing RA-02 (SX1278 433 MHz) on SPI3...\n", myNodeId);
-    int state = radio.begin(433.0, 250.0, 7, 5, 0x12, 17, 8);
+    Serial.printf("[LORA] Self ID: %s | Initializing RA-02 (SX1278 433 MHz, 500kHz BW) on SPI3...\n", myNodeId);
+    // 433.0 MHz, 500 kHz BW, SF7, CR 4/5, SyncWord 0x12, 17 dBm (high-speed walkie-talkie link)
+    int state = radio.begin(433.0, 500.0, 7, 5, 0x12, 17, 8);
     if (state != RADIOLIB_ERR_NONE) {
         Serial.printf("[LORA] Not detected (err=%d). Connect RA-02 on SPI3 when ready.\n", state);
         radioReady = false;
@@ -343,7 +464,7 @@ bool loraInit()
     onlinePeerCount = 0;
     nextHeartbeatMs = millis() + 1000 + random(0, 900);
     wifiLoraPushStatus(myNodeId, 0, "None");
-    Serial.printf("[LORA] Ready! %s | 433.0 MHz | Online Devices: 0\n", myNodeId);
+    Serial.printf("[LORA] Ready! %s | 433.0 MHz | BW 500kHz | Online Devices: 0\n", myNodeId);
     return true;
 }
 
@@ -364,7 +485,7 @@ bool loraSendText(const char *msg)
     memcpy(&pkt[4], msg, msgLen);
 
     radio.clearPacketReceivedAction();
-    int state = radio.transmit(pkt, 4 + msgLen);
+    int state = loraTransmitSafe(pkt, 4 + msgLen);
     rxPacketFlag = false;
     radio.setPacketReceivedAction(onLoraDio0);
     radio.startReceive();
@@ -385,7 +506,7 @@ bool loraSendBinary(const uint8_t *data, size_t len)
     }
 
     radio.clearPacketReceivedAction();
-    int state = radio.transmit(const_cast<uint8_t *>(data), len);
+    int state = loraTransmitSafe(data, len);
     rxPacketFlag = false;
     radio.setPacketReceivedAction(onLoraDio0);
     radio.startReceive();
@@ -393,29 +514,36 @@ bool loraSendBinary(const uint8_t *data, size_t len)
     return (state == RADIOLIB_ERR_NONE);
 }
 
-bool loraSendVoiceAdpcm(const uint8_t *adpcmData, size_t len)
+bool loraSendVoicePcm8k(const int16_t *pcm8k, size_t sampleCount)
 {
-    if (!radioReady || !adpcmData || len == 0) {
+    if (!radioReady || !pcm8k || sampleCount == 0) {
         return false;
     }
 
-    constexpr size_t CHUNK_PAYLOAD = 180; // 180B ADPCM + 7B header = 187B per LoRa frame
-    uint8_t totalChunks = (uint8_t)((len + CHUNK_PAYLOAD - 1) / CHUNK_PAYLOAD);
+    // 360 samples (45ms @ 8kHz) -> 180B 4-bit IMA-ADPCM + 10B header = 190B LoRa packet (8x compression!)
+    constexpr size_t SAMPLES_PER_CHUNK = 360;
+    uint8_t totalChunks = (uint8_t)((sampleCount + SAMPLES_PER_CHUNK - 1) / SAMPLES_PER_CHUNK);
     uint8_t msgId = nextVoiceMsgId++;
-    uint8_t pkt[7 + CHUNK_PAYLOAD];
+    uint8_t pkt[10 + (SAMPLES_PER_CHUNK / 2)];
 
-    Serial.printf("[LORA TX VOICE] (%s) Sending %u bytes (%u packets, msgId=%u)...\n",
-                  myNodeId, (unsigned)len, totalChunks, msgId);
+    Serial.printf("[LORA TX VOICE] (%s) Compressing %u samples (%.2fs) -> %u ADPCM pkts (msgId=%u)...\n",
+                  myNodeId, (unsigned)sampleCount, (float)sampleCount / 8000.0f, totalChunks, msgId);
     displayShowLoraStatus(myNodeId, onlinePeerCount, "TX Voice", displayGetBrightnessPct());
 
     radio.clearPacketReceivedAction();
     bool allOk = true;
-    size_t offset = 0;
+    int32_t pred = 0;
+    int stepIdx = 0;
+    size_t sampleOffset = 0;
 
     for (uint8_t seq = 0; seq < totalChunks; seq++) {
-        size_t chunkLen = len - offset;
-        if (chunkLen > CHUNK_PAYLOAD) chunkLen = CHUNK_PAYLOAD;
+        size_t chunkSamples = sampleCount - sampleOffset;
+        if (chunkSamples > SAMPLES_PER_CHUNK) chunkSamples = SAMPLES_PER_CHUNK;
+        if (chunkSamples & 1) chunkSamples--; // Keep even pair count per byte
+        if (chunkSamples == 0) break;
 
+        // Store exact ADPCM state in packet header so lost packets never corrupt following packets
+        int16_t pred16 = (int16_t)pred;
         pkt[0] = 0xA5;
         pkt[1] = 0x5A;
         pkt[2] = (uint8_t)((myShortId >> 8) & 0xFF);
@@ -423,16 +551,25 @@ bool loraSendVoiceAdpcm(const uint8_t *adpcmData, size_t len)
         pkt[4] = msgId;
         pkt[5] = seq;
         pkt[6] = totalChunks;
-        memcpy(&pkt[7], adpcmData + offset, chunkLen);
+        pkt[7] = (uint8_t)(pred16 & 0xFF);
+        pkt[8] = (uint8_t)((pred16 >> 8) & 0xFF);
+        pkt[9] = (uint8_t)stepIdx;
 
-        int state = radio.transmit(pkt, 7 + chunkLen);
+        size_t adpcmBytes = chunkSamples / 2;
+        for (size_t i = 0; i < adpcmBytes; i++) {
+            uint8_t n0 = imaEncodeSample(pcm8k[sampleOffset + i * 2], pred, stepIdx);
+            uint8_t n1 = imaEncodeSample(pcm8k[sampleOffset + i * 2 + 1], pred, stepIdx);
+            pkt[10 + i] = (uint8_t)(n0 | (n1 << 4));
+        }
+
+        int state = loraTransmitSafe(pkt, 10 + adpcmBytes);
         if (state != RADIOLIB_ERR_NONE) {
             allOk = false;
             Serial.printf("[LORA TX VOICE] Chunk %u/%u failed (err=%d)\n", seq + 1, totalChunks, state);
             break;
         }
-        offset += chunkLen;
-        delay(2);
+        sampleOffset += chunkSamples;
+        delay(8);
     }
 
     rxPacketFlag = false;
@@ -453,6 +590,27 @@ void loraUpdate()
     if (rxPacketFlag) {
         rxPacketFlag = false;
         handleIncomingPacket();
+    } else if (millis() - lastIrqPollMs >= 10) {
+        lastIrqPollMs = millis();
+        uint16_t irq = radio.getIRQFlags();
+        if (irq & 0x20) {
+            crcErrCount++;
+            radio.startReceive();
+        } else if (irq & 0x40) {
+            if (!warnedDio0Missing) {
+                warnedDio0Missing = true;
+                Serial.println("[LORA WARN] RX caught via SPI poll (DIO0 GPIO 21 ISR did not fire -> check DIO0 wire!)");
+            }
+            handleIncomingPacket();
+        }
+    }
+
+    // Flush speaker & mobile Wi-Fi jitter buffer if tail packets stopped arriving for > 450 ms
+    if (!rxVoicePlaybackStarted && rxVoiceChunksGot > 0 && (millis() - rxLastVoiceChunkMs >= 450)) {
+        rxVoicePlaybackStarted = true;
+        voiceStartSpeakerPlayback();
+        wifiLoraPushControl("CTRL:PLAY");
+        displayShowLoraStatus(myNodeId, onlinePeerCount, "Playing RX", displayGetBrightnessPct());
     }
 
     pruneExpiredPeers();
@@ -466,17 +624,25 @@ void loraUpdate()
     if (pttPressed && !lastPttPressed) {
         pttPressStartMs = millis();
         voiceStartLoraRecord();
-        Serial.println("[PTT] Pressed -> Recording mic for LoRa...");
+        Serial.println("[PTT] Pressed -> Recording mic for Walkie-Talkie LoRa TX...");
         displayShowLoraStatus(myNodeId, onlinePeerCount, "PTT REC", displayGetBrightnessPct());
     } else if (!pttPressed && lastPttPressed) {
         uint32_t heldMs = millis() - pttPressStartMs;
-        size_t adpcmBytes = 0;
-        const uint8_t *adpcmData = voiceStopLoraRecord(&adpcmBytes);
+        size_t pcmSamples = 0;
+        int32_t recPeak = 0;
+        const int16_t *pcmData = voiceStopLoraRecord(&pcmSamples, &recPeak);
 
-        if (heldMs < 250 || adpcmBytes < 40) {
+        Serial.printf("[PTT] Released (%lums) -> %u samples (8kHz), micRawPeak=%ld\n",
+                      (unsigned long)heldMs, (unsigned)pcmSamples, (long)recPeak);
+
+        if (heldMs < 250 || pcmSamples < 400) {
             loraSendText("PING");
         } else {
-            loraSendVoiceAdpcm(adpcmData, adpcmBytes);
+            if (recPeak < 12) {
+                Serial.println("[PTT WARN] Mic peak near 0! Check INMP441 wiring (SD:5, BCLK:42, LRC:41, 3.3V, L/R)");
+                displayShowVoiceText("Mic Signal = 0!", "Check INMP441 wiring", 1);
+            }
+            loraSendVoicePcm8k(pcmData, pcmSamples);
         }
     }
     lastPttPressed = pttPressed;
@@ -485,6 +651,11 @@ void loraUpdate()
 bool loraIsReady()
 {
     return radioReady;
+}
+
+bool loraIsTxOk()
+{
+    return radioReady && lastTxOk;
 }
 
 const char *loraGetSelfId()
@@ -501,7 +672,8 @@ int loraGetOnlineCount()
 void loraPrintPeers()
 {
     initSelfIdentity();
-    Serial.printf("\n[LORA PEERS] Self: %s | Online Devices: %d\n", myNodeId, onlinePeerCount);
+    Serial.printf("\n[LORA PEERS] Self: %s | Online Devices: %d | HB_TX=%lu HB_RX=%lu CRC_ERR=%lu\n",
+                  myNodeId, onlinePeerCount, (unsigned long)hbTxCount, (unsigned long)hbRxCount, (unsigned long)crcErrCount);
     for (int i = 0; i < MAX_PEERS; i++) {
         if (peers[i].active) {
             uint32_t ageSec = (millis() - peers[i].lastSeenMs) / 1000;

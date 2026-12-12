@@ -13,6 +13,12 @@ void diagnosticsRunActive4();
 void diagnosticsRunAll();
 
 /**
+ * @brief Refresh the 2-column component status dashboard on the TFT display
+ *        without interrupting background voice/LoRa operation.
+ */
+void diagnosticsUpdateDashboard(bool isDisplayAsleep, bool forceRedraw = false);
+
+/**
  * @brief Poll Serial Monitor for commands ('active', 'diag', 'send <msg>', 'bl <pct>', 'gpio', 'help').
  *        Non-blocking; safe to call every iteration of loop().
  */

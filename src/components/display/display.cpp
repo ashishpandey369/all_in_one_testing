@@ -32,6 +32,67 @@ Adafruit_ILI9341 tft(PIN_TFT_CS, PIN_TFT_DC, PIN_TFT_RST);
 #endif
 
 uint8_t currentBrightnessPct = 65; // Safe default (65%) avoids USB/BD140 brownouts
+
+// 2-column dashboard cache for flicker-free partial updates
+constexpr uint16_t COLOR_DARKGREEN = 0x0260;
+constexpr uint16_t COLOR_DARKRED   = 0x4000;
+constexpr uint16_t COLOR_FAILTEXT  = 0xFC92; // High-contrast light coral/red on dark red card
+
+constexpr int MAX_DASH_ITEMS = 12;
+bool dashActive = false;
+bool dashPrevOk[MAX_DASH_ITEMS] = {};
+char dashPrevStatus[MAX_DASH_ITEMS][14] = {};
+char dashPrevSelf[16] = "";
+uint8_t dashPrevBl = 255;
+int dashPrevOkCount = -1;
+int dashPrevTotal = -1;
+char bgBannerText[48] = "BG: Voice & LoRa Active";
+uint8_t bgBannerAlert = 0;
+
+void drawBgFooterBar()
+{
+    uint16_t barBg = COLOR_BLACK;
+    uint16_t barFg = COLOR_CYAN;
+    if (bgBannerAlert == 1) {
+        barBg = COLOR_YELLOW;
+        barFg = COLOR_BLACK;
+    } else if (bgBannerAlert == 2) {
+        barBg = COLOR_RED;
+        barFg = COLOR_WHITE;
+    }
+    tft.fillRect(4, 209, tft.width() - 8, 13, barBg);
+    tft.setTextColor(barFg);
+    tft.setTextSize(1);
+    tft.setCursor(8, 212);
+    tft.printf("%.48s", bgBannerText);
+}
+
+void drawDashTile(int idx, const ComponentStatusItem &item)
+{
+    int col = (idx < 6) ? 0 : 1;
+    int row = (idx < 6) ? idx : (idx - 6);
+    int x = (col == 0) ? 4 : 162;
+    int y = 26 + row * 30;
+    constexpr int w = 154;
+    constexpr int h = 27;
+
+    uint16_t fillCol   = item.ok ? COLOR_DARKGREEN : COLOR_DARKRED;
+    uint16_t borderCol = item.ok ? COLOR_GREEN     : COLOR_RED;
+    uint16_t statCol   = item.ok ? COLOR_GREEN     : COLOR_FAILTEXT;
+
+    tft.fillRoundRect(x, y, w, h, 3, fillCol);
+    tft.drawRoundRect(x, y, w, h, 3, borderCol);
+    tft.fillRect(x + 2, y + 3, 3, h - 6, borderCol);
+
+    tft.setTextSize(1);
+    tft.setTextColor(COLOR_WHITE);
+    tft.setCursor(x + 8, y + 10);
+    tft.printf("%-11.11s", item.name ? item.name : "");
+
+    tft.setTextColor(statCol);
+    tft.setCursor(x + 80, y + 10);
+    tft.printf("%-11.11s", item.status);
+}
 }
 
 void backlightInit()
@@ -277,6 +338,20 @@ void displayShowHi()
 
 void displayShowVoiceText(const char *detectedText, const char *statusText, uint8_t alertLevel)
 {
+    // Once the 2-column dashboard is active, keep voice/LoRa events in the compact background bar
+    if (dashActive) {
+        bgBannerAlert = alertLevel;
+        if (alertLevel == 2) {
+            snprintf(bgBannerText, sizeof(bgBannerText), "SOS! %s", statusText ? statusText : "EMERGENCY");
+        } else if (alertLevel == 1) {
+            snprintf(bgBannerText, sizeof(bgBannerText), "ALERT: %s", detectedText ? detectedText : "");
+        } else {
+            snprintf(bgBannerText, sizeof(bgBannerText), "BG: %s", detectedText && detectedText[0] ? detectedText : "Listening...");
+        }
+        drawBgFooterBar();
+        return;
+    }
+
     static uint8_t lastAlertLevel = 255;
 
     uint16_t bgColor     = COLOR_NAVY;
@@ -330,13 +405,73 @@ void displayShowVoiceText(const char *detectedText, const char *statusText, uint
     tft.print(detectedText && detectedText[0] ? detectedText : "Listening...");
 }
 
+void displayShowComponentGrid(const char *selfId, uint8_t brightnessPct,
+                              const ComponentStatusItem *items, int count,
+                              bool forceRedraw)
+{
+    if (!items || count <= 0) return;
+    if (count > MAX_DASH_ITEMS) count = MAX_DASH_ITEMS;
+
+    if (!dashActive || forceRedraw) {
+        dashActive = true;
+        tft.fillScreen(COLOR_BLACK);
+        dashPrevOkCount = -1;
+        dashPrevTotal = -1;
+        dashPrevBl = 255;
+        dashPrevSelf[0] = '\0';
+        for (int i = 0; i < MAX_DASH_ITEMS; i++) {
+            dashPrevStatus[i][0] = '\0';
+            dashPrevOk[i] = !items[i < count ? i : 0].ok;
+        }
+        drawBgFooterBar();
+    }
+
+    int okCount = 0;
+    for (int i = 0; i < count; i++) {
+        if (items[i].ok) okCount++;
+    }
+
+    const char *idStr = selfId ? selfId : "NODE";
+    if (forceRedraw || okCount != dashPrevOkCount || count != dashPrevTotal ||
+        brightnessPct != dashPrevBl || strncmp(dashPrevSelf, idStr, sizeof(dashPrevSelf) - 1) != 0) {
+        dashPrevOkCount = okCount;
+        dashPrevTotal = count;
+        dashPrevBl = brightnessPct;
+        snprintf(dashPrevSelf, sizeof(dashPrevSelf), "%s", idStr);
+
+        tft.fillRect(0, 0, tft.width(), 21, COLOR_NAVY);
+        tft.drawFastHLine(0, 21, tft.width(), COLOR_CYAN);
+        tft.setTextSize(1);
+        tft.setTextColor(COLOR_CYAN);
+        tft.setCursor(6, 7);
+        tft.printf("%s  STATUS", dashPrevSelf);
+
+        tft.setTextColor(COLOR_GREEN);
+        tft.setCursor(172, 7);
+        tft.printf("OK:%d/%d", okCount, count);
+
+        tft.setTextColor(COLOR_WHITE);
+        tft.setCursor(248, 7);
+        tft.printf("BL:%3u%%", brightnessPct);
+    }
+
+    for (int i = 0; i < count; i++) {
+        if (forceRedraw || items[i].ok != dashPrevOk[i] ||
+            strncmp(dashPrevStatus[i], items[i].status, sizeof(dashPrevStatus[i])) != 0) {
+            dashPrevOk[i] = items[i].ok;
+            snprintf(dashPrevStatus[i], sizeof(dashPrevStatus[i]), "%s", items[i].status);
+            drawDashTile(i, items[i]);
+        }
+    }
+}
+
 void displayShowLoraStatus(const char *selfId, int onlineCount, const char *loraInfo, uint8_t brightnessPct)
 {
     // Render compact status footer at bottom of screen without full-screen flicker
-    tft.fillRect(10, 224, tft.width() - 20, 14, COLOR_NAVY);
+    tft.fillRect(4, 224, tft.width() - 8, 14, COLOR_NAVY);
     tft.setTextColor(onlineCount > 0 ? COLOR_GREEN : COLOR_CYAN);
     tft.setTextSize(1);
-    tft.setCursor(14, 227);
+    tft.setCursor(8, 227);
     tft.printf("%s | Online:%d | BL:%u%% | %s",
                selfId ? selfId : "NODE",
                onlineCount,

@@ -28,6 +28,16 @@ void wifiLoraPushRxText(const char *msg, float rssi, float snr);
 void wifiLoraPushStatus(const char *selfId, int onlineCount, const char *peerList);
 
 /**
+ * @brief Clear ESP32 RX ring buffer and send CTRL:PRIME to browser BEFORE new burst samples arrive.
+ */
+void wifiLoraResetRxStream();
+
+/**
+ * @brief Send control command ("CTRL:PRIME" or "CTRL:PLAY") to mobile Wi-Fi audio player.
+ */
+void wifiLoraPushControl(const char *ctrl);
+
+/**
  * @brief Handle HTTP + WebSocket clients (runs on Core 0 task).
  */
 void wifiAudioUpdate();

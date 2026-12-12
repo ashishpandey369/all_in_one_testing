@@ -29,14 +29,19 @@ bool loraSendText(const char *msg);
 bool loraSendBinary(const uint8_t *data, size_t len);
 
 /**
- * @brief Packetize and transmit an 8 kHz 4-bit IMA-ADPCM voice recording over LoRa.
+ * @brief Compress 8 kHz 16-bit PCM into 4-bit IMA-ADPCM chunks and transmit over LoRa.
  */
-bool loraSendVoiceAdpcm(const uint8_t *adpcmData, size_t len);
+bool loraSendVoicePcm8k(const int16_t *pcm8k, size_t sampleCount);
 
 /**
  * @brief Returns true if RA-02 LoRa hardware initialized successfully.
  */
 bool loraIsReady();
+
+/**
+ * @brief Returns false if the most recent LoRa TX timed out or failed.
+ */
+bool loraIsTxOk();
 
 /**
  * @brief Returns this device's auto-generated unique ID (e.g., "NODE-CFF4") from eFuse MAC.

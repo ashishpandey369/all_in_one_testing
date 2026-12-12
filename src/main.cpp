@@ -68,14 +68,15 @@ void setup()
     if (!voiceReady) {
         Serial.println("Voice init failed -> brightness test mode.");
     } else {
-        char urlBuf[32];
-        snprintf(urlBuf, sizeof(urlBuf), "http://%s", wifiIp);
-        displayShowVoiceText("Listening...", urlBuf, 0);
-        displayShowLoraStatus(loraGetSelfId(), loraGetOnlineCount(), loraIsReady() ? "RX" : "NoLoRa", displayGetBrightnessPct());
+        voicePlayBeep(1046, 100); // Soft boot chime on MAX98357A so user hears DAC works
     }
 
-    // 4. Fast boot check of the 4 active components (run 'diag' in Serial for all 12 modules)
-    diagnosticsRunActive4();
+    // 4. Probe all 14 components at boot and render the 2-column Green/Red status dashboard
+    diagnosticsRunAll();
+    char urlBuf[32];
+    snprintf(urlBuf, sizeof(urlBuf), "http://%s", wifiIp);
+    displayShowVoiceText(urlBuf, "BG Ready", 0);
+    displayShowLoraStatus(loraGetSelfId(), loraGetOnlineCount(), loraIsReady() ? "RX" : "NoLoRa", displayGetBrightnessPct());
     Serial.flush();
 
     Serial.println("Controls:");
@@ -94,8 +95,7 @@ void loop()
     loraUpdate();
     if (voiceReady) {
         voiceUpdate(powerIsDisplayAsleep());
-    } else {
-        updateBrightnessTest(powerIsDisplayAsleep());
     }
+    diagnosticsUpdateDashboard(powerIsDisplayAsleep());
     delay(1);
 }
